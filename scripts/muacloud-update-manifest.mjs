@@ -192,11 +192,22 @@ function classify(path, name, version) {
   throw new Error(invalid)
 }
 
+// The distribution puller rejects larger assets. Check before publishing a
+// release that can never be served through the existing puller.
+const metadataLimit = 256 * 1024
+const packageLimit = 350 * 1024 * 1024
+
 function findBundles(input, config) {
   const files = new Map()
   const signatures = new Set()
   for (const path of walk(input)) {
     if (!/\.(?:exe|dmg|app\.tar\.gz)(?:\.sig)?$/i.test(path)) continue
+    const size = statSync(path).size
+    check(size, `Empty artifact: ${path}`)
+    check(
+      size < (path.endsWith('.sig') ? metadataLimit : packageLimit),
+      `Release asset too large: ${path}`,
+    )
     if (path.endsWith('.sig')) {
       signatures.add(path)
       continue
@@ -207,7 +218,6 @@ function findBundles(input, config) {
       config.version,
     )
     check(!files.has(id), `Duplicate artifact for ${id}: ${path}`)
-    check(statSync(path).size, `Empty artifact: ${path}`)
     files.set(id, path)
   }
   for (const id of [
@@ -229,24 +239,39 @@ function findBundles(input, config) {
   return files
 }
 
+function distributionBase(value) {
+  const base = new URL(value)
+  check(
+    ['https://dark-fo.rest', 'https://a.4iox.com'].includes(base.origin) &&
+      base.protocol === 'https:' &&
+      !base.username &&
+      !base.password &&
+      !/[?#\s\\]/.test(value),
+    'Expected an allowed HTTPS base URL without credentials, query or fragment',
+  )
+  return base.href.replace(/\/+$/, '')
+}
+
 function generate({
   input,
   output,
   'base-url': baseUrl,
+  'backup-base-url': backupUrl,
   'notes-file': notesFile,
 }) {
   check(
     input && output && baseUrl,
-    'Usage: node scripts/muacloud-update-manifest.mjs --input DIR --output DIR --base-url HTTPS_URL [--notes-file FILE]',
+    'Usage: node scripts/muacloud-update-manifest.mjs --input DIR --output DIR --base-url HTTPS_URL [--backup-base-url HTTPS_URL] [--notes-file FILE]',
   )
-  const base = new URL(baseUrl)
-  check(
-    base.protocol === 'https:' &&
-      !base.username &&
-      !base.password &&
-      !/[?#\s\\]/.test(baseUrl),
-    'Expected an HTTPS base URL without credentials, query or fragment',
-  )
+  const base = distributionBase(baseUrl)
+  const backup = backupUrl === undefined ? null : distributionBase(backupUrl)
+  if (backup) {
+    check(
+      new URL(base).hostname === 'dark-fo.rest' &&
+        new URL(backup).hostname === 'a.4iox.com',
+      'Primary and backup hosts must be dark-fo.rest and a.4iox.com respectively',
+    )
+  }
   const readProject = (file) =>
     readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
   const { version } = JSON.parse(readProject('package.json'))
@@ -272,7 +297,7 @@ function generate({
   const notes = notesFile
     ? readFileSync(notesFile, 'utf8').trim().replace(/\r\n/g, '\n')
     : ''
-  const releaseUrl = `${base.href.replace(/\/+$/, '')}/${version}`
+  const releaseUrl = `${base}/${version}`
   const target = join(output, version)
   check(
     !existsSync(target),
@@ -288,6 +313,7 @@ function generate({
     pub_date: new Date().toISOString(),
     platforms: {},
   }
+  const backupManifest = backup && { ...manifest, platforms: {} }
   try {
     mkdirSync(packages)
     for (const [id, source] of files) {
@@ -306,6 +332,10 @@ function generate({
       }
       copyFileSync(`${source}.sig`, `${dest}.sig`)
       const signature = readFileSync(`${dest}.sig`, 'utf8').trim()
+      check(
+        signature.length <= 8192,
+        `Signature too large for the updater: ${source}`,
+      )
       try {
         verifyArtifact(dest, signature, key)
         if (id.startsWith('app-')) checkMacApp(dest, arch, config)
@@ -320,6 +350,12 @@ function generate({
               ? 'darwin-x86_64'
               : 'darwin-aarch64'
         manifest.platforms[platform] = { url, signature }
+        if (backupManifest) {
+          backupManifest.platforms[platform] = {
+            url: `${backup}/${version}/${filename}`,
+            signature,
+          }
+        }
       }
     }
 
@@ -338,12 +374,19 @@ function generate({
       env.push(`windows_update_notes=${brief}`, `macos_update_notes=${brief}`)
     }
     writeFileSync(join(stage, 'desktop-update.env'), `${env.join('\n')}\n`)
-    writeFileSync(
-      join(stage, 'update.json'),
-      `${JSON.stringify(manifest, null, 2)}\n`,
-    )
-    // Publish the manifest last. A rejected input never replaces the live metadata.
-    for (const file of [version, 'desktop-update.env', 'update.json']) {
+    const feeds = new Map()
+    if (backupManifest) feeds.set('update-backup.json', backupManifest)
+    feeds.set('update.json', manifest)
+    for (const [name, feed] of feeds) {
+      const json = `${JSON.stringify(feed, null, 2)}\n`
+      check(
+        Buffer.byteLength(json) < metadataLimit,
+        `Release asset too large: ${name}`,
+      )
+      writeFileSync(join(stage, name), json)
+    }
+    // Publish the primary manifest last. A rejected input never replaces the live metadata.
+    for (const file of [version, 'desktop-update.env', ...feeds.keys()]) {
       renameSync(join(stage, file), join(output, file))
     }
     console.log(
@@ -360,6 +403,7 @@ try {
       input: { type: 'string' },
       output: { type: 'string' },
       'base-url': { type: 'string' },
+      'backup-base-url': { type: 'string' },
       'notes-file': { type: 'string' },
     },
   })

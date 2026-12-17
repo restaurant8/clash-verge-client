@@ -25,20 +25,6 @@ pub async fn current_proxy_flags() -> (bool, bool) {
     )
 }
 
-/// 兜底：把系统代理与 TUN 开关持久化为关闭。
-///
-/// 退出时仅临时重置 OS 代理是不够的：配置里 enable_system_proxy 仍为 true，
-/// 下次启动 init_system_proxy 会把系统代理重新指向本地端口；如果那时内核
-/// 没有可用配置（例如已退出登录、订阅拉取失败），设备会直接断网，连登录
-/// 接口都走这个失效代理，形成“无法上网、也无法登录”的死锁。
-async fn persist_proxy_disabled() {
-    Config::verge().await.edit_draft(|d| {
-        d.enable_system_proxy = Some(false);
-        d.enable_tun_mode = Some(false);
-    });
-    logging!(info, Type::System, "已将系统代理/TUN 开关持久化为关闭");
-}
-
 // The event loop may receive Exit directly during Windows logoff/shutdown.
 // A stored permit lets that final callback join an already running cleanup.
 static EXIT_CLEANED: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -84,10 +70,7 @@ async fn cleanup_before_exit() -> bool {
     // 保证配置落盘发生在清理之前——即使后续清理超时被看门狗强杀，
     // 下次启动也不会带着失效的系统代理起来。
     let (sys_proxy_enabled, tun_enabled) = current_proxy_flags().await;
-    if sys_proxy_enabled || tun_enabled {
-        persist_proxy_disabled().await;
-    }
-    Config::apply_all_and_save_file().await;
+    Config::save_committed_on_exit(true).await;
 
     logging!(info, Type::System, "开始异步清理资源");
     let cleanup_result = clean_async(sys_proxy_enabled, tun_enabled).await;

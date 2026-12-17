@@ -83,6 +83,10 @@ pub fn resolve_setup_async() {
         Handle::refresh_clash();
         refresh_tray_menu().await;
         resolve_done();
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(link) = server::current_launch_link() {
+            logging_error!(Type::Setup, resolve_scheme(&link).await);
+        }
     });
 }
 

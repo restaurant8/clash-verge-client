@@ -49,8 +49,15 @@ export function getHomeProxyState(
   tunAvailable: boolean,
 ) {
   const tun = tunRequested && tunAvailable
+  const needsTunReset = tunRequested && !tunAvailable
   return {
     active: system || tun,
+    needsTunReset,
+    help: tun
+      ? '如果使用网卡代理后没有网络，请在「高级设置」中打开「系统代理」。网卡代理会自动关闭。'
+      : !tunAvailable
+        ? '网卡代理服务不可用。请使用系统代理，或在「高级设置」中点击扳手图标安装服务。'
+        : '如果开启代理后没有网络，请点击首页右上角的「高级设置」，打开「网卡代理」。系统代理会自动关闭。',
     hint: tun
       ? '正在使用网卡代理，切换线路无需断开'
       : system
@@ -58,6 +65,21 @@ export function getHomeProxyState(
         : '',
     guidance: tunAvailable
       ? '日常上网推荐系统代理。如果无法上网，可以改用网卡代理。开启一项会自动关闭另一项。'
-      : '两种代理只能开启一项。要使用网卡代理，请先点击扳手图标安装服务。',
+      : needsTunReset && !system
+        ? '网卡代理已开启，但服务不可用。请关闭网卡代理或切换到系统代理。点击扳手图标可安装服务。'
+        : '两种代理只能开启一项。要使用网卡代理，请先点击扳手图标安装服务。',
   }
+}
+
+// Never display a transport error verbatim. Native errors can contain a
+// subscription URL, credentials or an internal file path.
+export function getHomeRetryHint(error?: string) {
+  if (!error) return '请检查网络后重新获取线路'
+  if (/超时|timeout|timed out/i.test(error)) return '请求超时，请检查网络后重试'
+  if (/获取线路失败|线路信息不完整/.test(error))
+    return '获取线路失败，请检查网络后重试'
+  if (/订阅信息|订阅配置/.test(error)) return '订阅加载失败，请重新同步账户'
+  if (/网络|连接 API|failed to fetch/i.test(error))
+    return '无法连接服务，请检查网络后重试'
+  return '账户同步失败，请稍后重试'
 }

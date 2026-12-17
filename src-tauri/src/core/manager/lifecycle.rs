@@ -22,10 +22,27 @@ const fn should_wait_for_service(tun_enabled: bool, service_ready: bool, is_admi
 enum HandoffOutcome {
     /// 服务尚未就绪
     NotReady,
-    /// 已完成或无需交接
+    /// 已完成、已处理失败或无需交接
     Done,
-    /// 交接失败并已回退
-    Failed,
+}
+
+#[cfg(any(target_os = "windows", test))]
+async fn complete_handoff(
+    service: impl Future<Output = Result<()>>,
+    fallback: impl Future<Output = Result<()>>,
+    unavailable: impl Future<Output = ()>,
+) {
+    if let Err(err) = service.await {
+        logging!(warn, Type::Core, "handoff to service failed: {err}; restarting sidecar");
+        if let Err(err) = fallback.await {
+            logging!(
+                error,
+                Type::Core,
+                "failed to restart sidecar after handoff failure: {err}"
+            );
+            unavailable.await;
+        }
+    }
 }
 
 impl CoreManager {
@@ -149,6 +166,12 @@ impl CoreManager {
     // Caller serializes the config and the lifecycle. Do not use a regular
     // proxy toggle here: it may try to reload an unavailable core.
     pub(super) async fn handle_unavailable_core(&self) {
+        self.handle_unavailable_core_inner(false).await;
+    }
+
+    // A handoff already owns the update permit. Do not attempt to acquire
+    // it twice or the runtime TUN flag would survive the failed handoff.
+    async fn handle_unavailable_core_inner(&self, update_locked: bool) {
         logging_error!(Type::Core, crate::core::sysopt::Sysopt::global().reset_sysproxy().await);
         if Handle::global().is_exiting() {
             return;
@@ -157,8 +180,14 @@ impl CoreManager {
         if matches!(*self.get_running_mode(), RunningMode::NotRunning) {
             logging_error!(Type::Core, crate::utils::resolve::dns::restore_public_dns().await);
         }
-        if matches!(*self.get_running_mode(), RunningMode::NotRunning) && self.try_start_config_update() {
-            defer! { self.finish_config_update(); }
+        if matches!(*self.get_running_mode(), RunningMode::NotRunning)
+            && (update_locked || self.try_start_config_update())
+        {
+            defer! {
+                if !update_locked {
+                    self.finish_config_update();
+                }
+            }
             let runtime = Config::runtime().await;
             runtime.edit_draft(|data| {
                 if let Some(config) = data.config.as_mut()
@@ -304,11 +333,6 @@ impl CoreManager {
                 match manager.try_handoff_sidecar_to_service().await {
                     // 已交接或无需交接
                     HandoffOutcome::Done => break,
-                    // 已回退 sidecar,停止重试
-                    HandoffOutcome::Failed => {
-                        logging!(warn, Type::Core, "handoff attempt failed; staying in sidecar mode");
-                        break;
-                    }
                     HandoffOutcome::NotReady => {}
                 }
             }
@@ -333,7 +357,11 @@ impl CoreManager {
             return HandoffOutcome::NotReady;
         }
 
-        // 先抢 config 锁;失败则让位给正在进行的更新。
+        // Cleanup can commit the proxy flags. Never share a draft with a
+        // concurrent toggle, and keep the patch -> config -> lifecycle order.
+        let Ok(_patch) = crate::feat::VERGE_PATCH_LOCK.try_lock() else {
+            return HandoffOutcome::NotReady;
+        };
         if !self.try_start_config_update() {
             return HandoffOutcome::NotReady;
         }
@@ -345,8 +373,9 @@ impl CoreManager {
         let _life = self.lifecycle_lock.lock().await;
 
         // 持锁后复检运行模式和 TUN 状态
-        if !matches!(*self.get_running_mode(), RunningMode::Sidecar)
-            || !Config::verge().await.latest_arc().enable_tun_mode.unwrap_or(false)
+        if Handle::global().is_exiting()
+            || !matches!(*self.get_running_mode(), RunningMode::Sidecar)
+            || !Config::verge().await.data_arc().enable_tun_mode.unwrap_or(false)
         {
             return HandoffOutcome::Done;
         }
@@ -358,35 +387,48 @@ impl CoreManager {
         );
         self.stop_core_by_sidecar();
 
-        match self.start_core_by_service().await {
-            Ok(()) => {
-                logging!(info, Type::Core, "handoff to service mode succeeded");
-                HandoffOutcome::Done
-            }
-            Err(e) => {
-                logging!(
-                    error,
-                    Type::Core,
-                    "handoff to service failed: {}; restarting sidecar",
-                    e
-                );
-                if let Err(e2) = self.start_core_by_sidecar().await {
-                    logging!(
-                        error,
-                        Type::Core,
-                        "failed to restart sidecar after handoff failure: {}",
-                        e2
-                    );
-                }
-                HandoffOutcome::Failed
-            }
-        }
+        complete_handoff(self.start_core_by_service(), self.start_core_by_sidecar(), async {
+            self.set_running_mode(RunningMode::NotRunning);
+            self.handle_unavailable_core_inner(true).await;
+            Handle::notice_message(
+                "set_config::error",
+                "服务和备用内核均启动失败，网卡代理已关闭，请重新连接",
+            );
+        })
+        .await;
+        self.after_core_process();
+        HandoffOutcome::Done
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::should_wait_for_service;
+    use super::{complete_handoff, should_wait_for_service};
+
+    #[tokio::test]
+    async fn service_handoff_cleans_up_only_if_both_launches_fail() {
+        for (service_ok, fallback_ok) in [(true, false), (false, true), (false, false)] {
+            let mut retried = false;
+            let mut cleaned = false;
+            complete_handoff(
+                async {
+                    anyhow::ensure!(service_ok, "service failed");
+                    Ok(())
+                },
+                async {
+                    retried = true;
+                    anyhow::ensure!(fallback_ok, "sidecar failed");
+                    Ok(())
+                },
+                async {
+                    cleaned = true;
+                },
+            )
+            .await;
+            assert_eq!(retried, !service_ok);
+            assert_eq!(cleaned, !service_ok && !fallback_ok);
+        }
+    }
 
     #[test]
     fn service_wait_is_only_required_for_non_admin_tun() {

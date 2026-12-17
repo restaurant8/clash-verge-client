@@ -43,13 +43,18 @@ import { patchClashMode } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
 import { formatBytes, formatDateTime } from '@/services/xboard/format'
 
-import { getHomeProxyState, getHomeState } from './home-state'
+import { getHomeProxyState, getHomeRetryHint, getHomeState } from './home-state'
 import { Landscape } from './landscape'
 
 const messages = {
   sync: ['正在同步账户', '正在获取你的套餐和可用线路', '请稍候'],
   ready: ['尚未连接', '点击下方按钮，使用当前线路连接', '一键连接'],
   active: ['已连接', '', '断开连接'],
+  staleTun: [
+    '网卡代理不可用',
+    '请先关闭网卡代理，再使用系统代理',
+    '关闭网卡代理',
+  ],
   expired: ['套餐已到期', '续费后就能继续使用原来的线路', '去续费'],
   exhausted: ['本期流量已用完', '查看套餐，了解可用的流量选项', '查看套餐'],
   empty: ['欢迎使用 MuaCloud', '先选择一个套餐，开通后即可连接', '选择套餐'],
@@ -85,17 +90,29 @@ export default function HomeDashboard() {
   const proxy = getHomeProxyState(indicator, tun, isTunModeAvailable)
   const { active } = proxy
   const direct = clashConfig?.mode?.toLowerCase() === 'direct'
-  const step = active ? 'active' : status
+  const canDisconnect = active || proxy.needsTunReset
+  const step = active ? 'active' : proxy.needsTunReset ? 'staleTun' : status
   const [title, hint, label] = messages[step]
-  const proxyAction = active || step === 'ready'
+  const proxyAction = canDisconnect || step === 'ready'
   const waiting =
     Boolean(pending) ||
     step === 'sync' ||
-    (!active && (refreshing || (step === 'ready' && !verge)))
+    (!canDisconnect && (refreshing || (step === 'ready' && !verge)))
   const ready = status === 'ready'
   const hasTraffic =
     total > 0 && account.accountHydrated && !subscribeInfo?.error
   const remaining = Math.max(0, total - used)
+
+  const connectionHint = () => {
+    if (failure) return failure
+    if (step === 'staleTun') return hint
+    if (status === 'retry') return getHomeRetryHint(account.lastError)
+    if (active && !ready && status !== 'sync')
+      return '当前线路不可用，请先断开再检查套餐'
+    if (active && direct) return '当前为直连，请在高级设置中切换模式'
+    if (direct && ready) return '连接时将切换为智能分流'
+    return active ? proxy.hint : hint
+  }
 
   const perform = useLockFn(async () => {
     if (waiting) return
@@ -108,9 +125,9 @@ export default function HomeDashboard() {
       navigate('/plans')
       return
     }
-    setPending(active ? '正在断开' : '正在连接')
+    setPending(canDisconnect ? '正在断开' : '正在连接')
     try {
-      if (active) {
+      if (canDisconnect) {
         if (tun) {
           await patchVerge({
             enable_tun_mode: false,
@@ -145,7 +162,7 @@ export default function HomeDashboard() {
     } catch {
       mutateVerge()
       await invalidateProxyState()
-      const message = active
+      const message = canDisconnect
         ? '未能断开，请在高级设置中检查代理开关'
         : '连接失败，请检查系统代理设置'
       setFailure(message)
@@ -159,7 +176,7 @@ export default function HomeDashboard() {
     <XboardPage
       title="网络连接"
       action={
-        (ready || active) && (
+        (ready || canDisconnect) && (
           <Button
             color="inherit"
             startIcon={<TuneRounded />}
@@ -215,16 +232,7 @@ export default function HomeDashboard() {
                 fontSize: 13,
               }}
             >
-              {failure ||
-                (active && !ready && status !== 'sync'
-                  ? '当前线路不可用，请先断开再检查套餐'
-                  : active && direct
-                    ? '当前为直连，请在高级设置中切换模式'
-                    : direct && ready
-                      ? '连接时将切换为智能分流'
-                      : active
-                        ? proxy.hint
-                        : hint)}
+              {connectionHint()}
             </Typography>
             <Box sx={{ position: 'relative', mt: 'clamp(21px, 4vh, 38px)' }}>
               <Button
@@ -270,7 +278,7 @@ export default function HomeDashboard() {
               </Button>
               {proxyAction && (
                 <Tooltip
-                  title="如果开启代理后没有网络，请点击首页右上角的「高级设置」，打开「网卡代理」。系统代理会自动关闭。"
+                  title={proxy.help}
                   placement="right"
                   arrow
                   describeChild
@@ -291,8 +299,10 @@ export default function HomeDashboard() {
                 >
                   <IconButton
                     aria-label="连接帮助"
-                    onClick={() => setAdvanced(true)}
-                    disabled={waiting}
+                    aria-disabled={waiting}
+                    onClick={() => {
+                      if (!waiting) setAdvanced(true)
+                    }}
                     size="small"
                     sx={{
                       position: 'absolute',
@@ -368,7 +378,7 @@ export default function HomeDashboard() {
                 >
                   {hasPlan && subscribeInfo && !subscribeInfo.error
                     ? expiration
-                      ? formatDateTime(expiration).slice(0, 10) + ' 到期'
+                      ? `${formatDateTime(expiration).slice(0, 10)} 到期`
                       : '不限期'
                     : status === 'empty'
                       ? '支付完成后，刷新账户即可获取线路。'
@@ -449,7 +459,9 @@ export default function HomeDashboard() {
             <ProxyControlSwitches
               mode="both"
               noRightPadding
-              onError={(err) => showNotice.error(err)}
+              onError={() =>
+                showNotice.error('代理设置保存失败，请检查服务状态后重试')
+              }
             />
             <Divider />
             <ClashModeCard />

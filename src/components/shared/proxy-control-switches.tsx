@@ -94,7 +94,7 @@ const SwitchRow = ({
       }}
     >
       <Box sx={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
-        {active ? (
+        {active && highlight ? (
           <PlayCircleOutlineRounded
             sx={{ flex: '0 0 auto', color: 'success.main', mr: 1 }}
           />
@@ -176,7 +176,7 @@ const ProxyControlSwitches = ({
   })
 
   const handleTunToggle = async (value: boolean) => {
-    if (!isTunModeAvailable) {
+    if (value && !isTunModeAvailable) {
       const msgKey = 'settings.sections.proxyControl.tooltips.tunUnavailable'
       showErrorNotice(msgKey)
       throw new Error(t(msgKey))
@@ -219,6 +219,9 @@ const ProxyControlSwitches = ({
     (label === t('settings.sections.system.toggles.tunMode') ? 'tun' : 'system')
   const systemActive =
     systemProxyIndicator && !(isTunModeAvailable && enable_tun_mode)
+  // During service startup or a failed auto-disable, the stored TUN switch
+  // must remain switchable off without advertising a working connection.
+  const tunChecked = Boolean(enable_tun_mode) && !systemActive
   const isSystemProxyMode = switchMode !== 'tun'
   const isTunMode = switchMode !== 'system'
 
@@ -246,7 +249,7 @@ const ProxyControlSwitches = ({
       {isTunMode && (
         <SwitchRow
           label={label ?? t('settings.sections.proxyControl.fields.tunMode')}
-          active={isTunModeAvailable && Boolean(enable_tun_mode)}
+          active={tunChecked}
           infoTitle={t('settings.sections.proxyControl.tooltips.tunMode')}
           onInfoClick={() =>
             canOpenPlatformDialogs
@@ -255,7 +258,7 @@ const ProxyControlSwitches = ({
           }
           onToggle={(value) => changeProxy(() => handleTunToggle(value))}
           onError={onError}
-          disabled={switching || !isTunModeAvailable}
+          disabled={switching || (!isTunModeAvailable && !tunChecked)}
           highlight={isTunModeAvailable && Boolean(enable_tun_mode)}
           extraIcons={
             <>

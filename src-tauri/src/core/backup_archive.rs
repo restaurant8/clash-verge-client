@@ -78,9 +78,7 @@ fn validate(directory: &Path) -> Result<(Vec<String>, Vec<u8>, Vec<u8>)> {
     let mut retained_parts = HashSet::new();
     let items = profiles.items.get_or_insert_with(Vec::new);
     items.retain(|item| {
-        let owned = item.uid.as_deref() == Some("xboard-subscription-profile")
-            || (item.itype.as_deref() == Some("local")
-                && item.desc.as_deref() == Some("由云端订阅服务生成，连接前会重新校验套餐和节点。"));
+        let owned = item.is_managed_subscription();
         if let Some(options) = &item.option {
             let parts = if owned { &mut managed_parts } else { &mut retained_parts };
             for part in [

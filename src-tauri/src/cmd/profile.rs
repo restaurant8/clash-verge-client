@@ -18,12 +18,10 @@ use crate::{
 };
 use clash_verge_draft::{Draft, SharedDraft};
 use clash_verge_logging::{Type, logging, logging_error};
-use scopeguard::defer;
 use smartstring::alias::String;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-static CURRENT_SWITCHING_PROFILE: AtomicBool = AtomicBool::new(false);
+pub(crate) static PROFILE_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn profile_import_error(err: &anyhow::Error) -> std::string::String {
     if let Some(cause) = err.chain().find(|cause| cause.to_string().contains("TLS 1.0/1.1")) {
@@ -297,12 +295,13 @@ async fn perform_config_update(
     current_value: Option<&String>,
     current_profile: Option<&String>,
 ) -> CmdResult<ValidationOutcome> {
-    defer! {
-        CURRENT_SWITCHING_PROFILE.store(false, Ordering::Release);
-    }
     let update_result =
         tokio::time::timeout(Duration::from_secs(30), CoreManager::global().update_config_forced()).await;
 
+    if handle::Handle::global().is_exiting() {
+        Config::profiles().await.discard();
+        return Err("应用正在退出".into());
+    }
     match update_result {
         Ok(Ok(outcome)) if outcome.is_valid() => handle_success(current_value).await,
         Ok(Ok(outcome)) => handle_validation_failure(outcome, current_profile).await,
@@ -314,14 +313,13 @@ async fn perform_config_update(
 /// 修改profiles的配置
 #[tauri::command]
 pub async fn patch_profiles_config(profiles: IProfiles) -> CmdResult<ValidationOutcome> {
-    if CURRENT_SWITCHING_PROFILE
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
+    let Ok(_switch) = PROFILE_SWITCH_LOCK.try_lock() else {
         logging!(info, Type::Cmd, "当前正在切换配置，放弃请求");
         return Ok(ValidationOutcome::Busy);
+    };
+    if handle::Handle::global().is_exiting() {
+        return Err("应用正在退出".into());
     }
-
     let target_profile = profiles.current.as_ref();
 
     logging!(info, Type::Cmd, "开始修改配置文件，目标profile: {:?}", target_profile);

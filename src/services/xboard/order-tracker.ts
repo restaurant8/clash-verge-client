@@ -17,7 +17,7 @@ type Snapshot = {
   tradeNo: string
   busy: boolean
   message: string
-  severity: 'info' | 'error' | 'success'
+  severity: 'info' | 'warning' | 'error' | 'success'
   retry: 'check' | 'sync' | 'list' | null
 }
 
@@ -96,6 +96,7 @@ export const createOrderTracker = (api: Services) => {
     if (account.status === 'rejected' || !account.value) {
       update({
         message: '订单已完成，账户或订阅同步失败。请重试同步，无需再次付款。',
+        severity: 'warning',
       })
       return
     }

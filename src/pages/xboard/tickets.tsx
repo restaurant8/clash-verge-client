@@ -115,8 +115,13 @@ const TicketsPage = () => {
   )
 
   useEffect(() => {
-    if (session) void loadTickets().catch(() => setListFailed(true))
-  }, [session, loadTickets])
+    // A cache hit after a failed manual refresh is not a successful reload.
+    if (!session || resourceCache.tickets) return
+    void loadTickets().then(
+      () => setListFailed(false),
+      () => setListFailed(true),
+    )
+  }, [session, loadTickets, resourceCache.tickets])
 
   const tickets = useMemo(
     () => resourceCache.tickets ?? [],

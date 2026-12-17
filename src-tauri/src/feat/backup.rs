@@ -1,13 +1,14 @@
 use crate::{
     config::{Config, IClashTemp, IProfiles, IVerge},
-    core::{backup, backup_archive},
+    core::{backup, backup_archive, handle::Handle},
+    module::auto_backup::AutoBackupManager,
     process::AsyncHandler,
     utils::{
-        dirs::{PathBufExec as _, app_home_dir, local_backup_dir, verge_path},
+        dirs::{PathBufExec as _, app_home_dir, local_backup_dir, profiles_path, verge_path},
         help,
     },
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use chrono::Utc;
 use clash_verge_logging::{Type, logging};
 use reqwest_dav::list_cmd::ListFile;
@@ -24,82 +25,84 @@ pub struct LocalBackupFile {
     pub content_length: u64,
 }
 
-/// Load restored verge.yaml from disk, merge back WebDAV creds, save, and sync memory.
-/// Also reload other restored configs so restarts won't overwrite them.
-async fn finalize_restored_verge_config(
-    webdav_url: Option<String>,
-    webdav_username: Option<String>,
-    webdav_password: Option<String>,
-) -> Result<()> {
-    // Do NOT silently fallback to defaults; a broken/missing verge.yaml means restore failed.
-    // Propagate the error so the UI/user can react accordingly.
+async fn stage_restored_settings(previous: &IVerge) -> Result<IVerge> {
     let mut restored = help::read_yaml::<IVerge>(&verge_path()?).await?;
     restored.normalize_proxy_modes();
-    restored.webdav_url = webdav_url;
-    restored.webdav_username = webdav_username;
-    restored.webdav_password = webdav_password;
+    restored.webdav_url = previous.webdav_url.clone();
+    restored.webdav_username = previous.webdav_username.clone();
+    restored.webdav_password = previous.webdav_password.clone();
     restored.save_file().await?;
-
     let restored_clash = IClashTemp::new().await;
-    let clash_draft = Config::clash().await;
-    clash_draft.edit_draft(|d| {
-        *d = restored_clash.clone();
-    });
-    clash_draft.apply();
-
-    let restored_profiles = IProfiles::new().await;
-    let profiles_draft = Config::profiles().await;
-    profiles_draft.edit_draft(|d| {
-        *d = restored_profiles.clone();
-    });
-    profiles_draft.apply();
-
-    let verge_draft = Config::verge().await;
-    verge_draft.edit_draft(|d| {
-        *d = restored.clone();
-    });
-    verge_draft.apply();
-
-    // Ensure side-effects (flags, tray, sysproxy, hotkeys, auto-backup refresh, etc.) run.
-    // Use not_save_file = true to avoid extra I/O (we already persisted the restored file).
-    super::patch_verge(&restored, true).await
+    let restored_profiles = help::read_yaml::<IProfiles>(&profiles_path()?).await?;
+    // Config generation reads latest_arc. Keep the committed data intact
+    // until validation and all runtime side effects have succeeded.
+    Config::clash().await.edit_draft(|d| *d = restored_clash);
+    Config::profiles().await.edit_draft(|d| *d = restored_profiles);
+    Config::verge().await.edit_draft(|d| *d = restored.clone());
+    Ok(restored)
 }
 
-async fn restore_archive(source: PathBuf) -> Result<()> {
-    let _guard = backup_archive::LOCK.try_lock()?;
-    let home = app_home_dir()?;
-    let verge = Config::verge().await;
-    let clash = Config::clash().await;
-    let profiles = Config::profiles().await;
-    let prev_verge = verge.data_arc();
-    let prev_clash = clash.data_arc();
-    let prev_profiles = profiles.data_arc();
-
-    let mut restore = AsyncHandler::spawn_blocking(move || backup_archive::Restore::prepare(home, &source)).await??;
-    let result = finalize_restored_verge_config(
-        prev_verge.webdav_url.clone(),
-        prev_verge.webdav_username.clone(),
-        prev_verge.webdav_password.clone(),
-    )
+// Put the old files back before regenerating the previous runtime. Otherwise
+// paths in the old index may still refer to the newly extracted contents.
+async fn reconcile_archive(
+    staged: Result<IVerge>,
+    previous: &IVerge,
+    mut apply: impl AsyncFnMut(&IVerge) -> Result<()>,
+    rollback: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let result = async {
+        let target = staged?;
+        ensure!(!Handle::global().is_exiting(), "应用正在退出");
+        apply(&target).await?;
+        ensure!(!Handle::global().is_exiting(), "应用正在退出");
+        Ok::<_, anyhow::Error>(())
+    }
     .await;
     if let Err(err) = result {
-        let disk = restore.rollback();
-        clash.edit_draft(|d| *d = (**prev_clash).clone());
-        clash.apply();
-        profiles.edit_draft(|d| *d = (**prev_profiles).clone());
-        profiles.apply();
-        verge.edit_draft(|d| *d = (**prev_verge).clone());
-        verge.apply();
-        let applied = super::patch_verge(&prev_verge, true).await;
-        disk?;
-        if let Err(recovery) = applied {
+        rollback()?;
+        if !Handle::global().is_exiting()
+            && let Err(recovery) = apply(previous).await
+        {
             return Err(anyhow!(
                 "Restore failed ({err}), original settings need a restart ({recovery})"
             ));
         }
         return Err(err);
     }
+    Ok(())
+}
+
+async fn restore_archive(source: PathBuf) -> Result<()> {
+    let _archive = backup_archive::LOCK.try_lock()?;
+    let _patch = super::VERGE_PATCH_LOCK.try_lock()?;
+    let _clash = super::config::CLASH_PATCH_LOCK.try_lock()?;
+    let _profile = crate::cmd::profile::PROFILE_SWITCH_LOCK.try_lock()?;
+    ensure!(!Handle::global().is_exiting(), "应用正在退出");
+    let home = app_home_dir()?;
+    let verge = Config::verge().await;
+    let clash = Config::clash().await;
+    let profiles = Config::profiles().await;
+    let previous = verge.data_arc();
+
+    let mut restore = AsyncHandler::spawn_blocking(move || backup_archive::Restore::prepare(home, &source)).await??;
+    let staged = stage_restored_settings(&previous).await;
+    reconcile_archive(staged, &previous, super::config::apply_archive_settings, || {
+        clash.discard();
+        profiles.discard();
+        verge.discard();
+        restore.rollback()
+    })
+    .await?;
+    clash.apply();
+    profiles.apply();
+    verge.apply();
     restore.commit();
+    Handle::refresh_verge();
+    Handle::refresh_clash();
+    Handle::refresh_profiles();
+    if let Err(err) = AutoBackupManager::global().refresh_settings().await {
+        logging!(warn, Type::Backup, "Failed to refresh automatic backup settings: {err}");
+    }
     Ok(())
 }
 
@@ -343,4 +346,48 @@ pub async fn export_local_backup(filename: String, destination: String) -> Resul
         .map(|_| ())
         .map_err(|err| anyhow!("Failed to export backup file: {err:#?}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_restore_reapplies_previous_profile_only_after_disk_rollback() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("profiles.yaml");
+        let settings = IVerge {
+            enable_tun_mode: Some(false),
+            enable_system_proxy: Some(false),
+            ..IVerge::default()
+        };
+        for fail in [false, true] {
+            std::fs::write(&file, "current: new")?;
+            let mut seen = Vec::new();
+            let result = reconcile_archive(
+                Ok(settings.clone()),
+                &settings,
+                async |target| {
+                    assert_eq!(target.enable_tun_mode, Some(false));
+                    assert_eq!(target.enable_system_proxy, Some(false));
+                    seen.push(std::fs::read_to_string(&file)?);
+                    ensure!(!fail || seen.len() != 1, "rejected by mock runtime");
+                    Ok(())
+                },
+                || {
+                    std::fs::write(&file, "current: old")?;
+                    Ok(())
+                },
+            )
+            .await;
+            if fail {
+                assert!(result.is_err());
+                assert_eq!(seen, ["current: new", "current: old"]);
+            } else {
+                result?;
+                assert_eq!(seen, ["current: new"]);
+            }
+        }
+        Ok(())
+    }
 }

@@ -367,6 +367,19 @@ pub async fn init_resources() -> Result<()> {
 }
 
 /// initialize url scheme
+#[cfg(any(windows, test))]
+fn windows_scheme_command(exe: &str) -> std::string::String {
+    format!(r#""{exe}" "%1""#)
+}
+
+#[test]
+fn quotes_executable_and_deep_link_independently() {
+    assert_eq!(
+        windows_scheme_command(r"C:\Program Files\MuaCloud\app.exe"),
+        r#""C:\Program Files\MuaCloud\app.exe" "%1""#
+    );
+}
+
 #[cfg(target_os = "windows")]
 pub fn init_scheme() -> Result<()> {
     use tauri::utils::platform::current_exe;
@@ -385,7 +398,7 @@ pub fn init_scheme() -> Result<()> {
         let (default_icon, _) = hkcu.create_subkey(format!("{key}\\DefaultIcon"))?;
         default_icon.set_value("", &app_exe)?;
         let (command, _) = hkcu.create_subkey(format!("{key}\\Shell\\Open\\Command"))?;
-        command.set_value("", &format!("{app_exe} \"%1\""))?;
+        command.set_value("", &windows_scheme_command(&app_exe))?;
     }
 
     Ok(())

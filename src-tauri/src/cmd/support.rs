@@ -22,6 +22,7 @@ pub async fn support_chat(window: WebviewWindow, site: Option<String>) -> CmdRes
         if site.is_none() {
             return chat.destroy().map_err(|_| "无法关闭客服窗口".into());
         }
+        chat.unminimize().map_err(|_| "无法恢复客服窗口")?;
         chat.show().map_err(|_| "无法打开客服窗口")?;
         return chat.set_focus().map_err(|_| "无法激活客服窗口".into());
     }

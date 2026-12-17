@@ -46,7 +46,7 @@ pub async fn restart_app() {
     }
 
     utils::server::shutdown_embedded_server();
-    Config::apply_all_and_save_file().await;
+    Config::save_committed_on_exit(false).await;
 
     logging!(info, Type::System, "开始异步清理资源");
     // 重启后应用会立刻回来并按配置恢复代理，这里不持久化关闭开关

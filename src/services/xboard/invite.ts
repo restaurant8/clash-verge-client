@@ -24,13 +24,8 @@ export const buildInviteLink = (remote: XboardResolvedConfig, code: string) => {
     const domain = raw?.trim()
     if (!domain || /[\s\\]/.test(domain)) continue
     try {
-      const url = new URL(domain.includes('://') ? domain : 'https://' + domain)
-      if (
-        !['https:', 'http:'].includes(url.protocol) ||
-        url.username ||
-        url.password
-      )
-        continue
+      const url = new URL(domain.includes('://') ? domain : `https://${domain}`)
+      if (url.protocol !== 'https:' || url.username || url.password) continue
       const base = url.origin + url.pathname.replace(/\/+$/, '')
       return `${base}/#/register?code=${encodeURIComponent(code)}`
     } catch {

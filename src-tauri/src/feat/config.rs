@@ -310,6 +310,20 @@ async fn restore_proxy_mode(previous: &IVerge) {
     handle::Handle::refresh_verge();
 }
 
+// Restoring an archive replaces entire files. A sparse switch patch cannot
+// express a changed config.yaml, DNS policy or active profile. Always validate
+// and apply the generated runtime on both installation and rollback.
+fn archive_update_flags(target: &IVerge) -> UpdateFlags {
+    determine_update_flags(target) | UpdateFlags::CLASH_CONFIG | UpdateFlags::GROUP_SYS_TRAY
+}
+
+pub(super) async fn apply_archive_settings(target: &IVerge) -> Result<()> {
+    let mut effective = target.clone();
+    effective.enable_system_proxy.get_or_insert(false);
+    effective.enable_tun_mode.get_or_insert(false);
+    process_terminated_flags(archive_update_flags(&effective), &effective).await
+}
+
 pub(crate) static VERGE_PATCH_LOCK: Mutex<()> = Mutex::const_new(());
 
 pub async fn patch_verge(patch: &IVerge, not_save_file: bool) -> Result<()> {
@@ -340,6 +354,10 @@ pub async fn patch_verge(patch: &IVerge, not_save_file: bool) -> Result<()> {
     }
     logging!(debug, Type::Setup, "Determined update flags: {:?}", update_flags);
     let mut result = process_terminated_flags(update_flags, &patch).await;
+    if handle::Handle::global().is_exiting() {
+        verge.discard();
+        anyhow::bail!("应用正在退出");
+    }
     if switching && !not_save_file && result.is_ok() {
         result = verge.latest_arc().save_file().await;
     }
@@ -418,6 +436,19 @@ mod tests {
             assert!(determine_update_flags(&patch).contains(UpdateFlags::SYS_PROXY));
         }
     }
+    #[test]
+    fn full_archive_and_rollback_never_skip_core_refresh() {
+        for target in [
+            IVerge::default(),
+            proxy_patch(Some(false), Some(false)),
+            proxy_patch(Some(false), Some(true)),
+            proxy_patch(Some(true), Some(false)),
+        ] {
+            let flags = super::archive_update_flags(&target);
+            assert!(flags.contains(UpdateFlags::CLASH_CONFIG));
+        }
+    }
+
     #[test]
     fn logout_only_reloads_an_active_tun() {
         let patch = proxy_patch(Some(false), Some(false));

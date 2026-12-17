@@ -152,6 +152,12 @@ impl PrfOption {
 }
 
 impl PrfItem {
+    pub(crate) fn is_managed_subscription(&self) -> bool {
+        self.uid.as_deref() == Some("xboard-subscription-profile")
+            || (self.itype.as_deref() == Some("local")
+                && self.desc.as_deref() == Some("由云端订阅服务生成，连接前会重新校验套餐和节点。"))
+    }
+
     /// From partial item
     /// must contain `itype`
     pub async fn from(item: &Self, file_data: Option<String>) -> Result<Self> {

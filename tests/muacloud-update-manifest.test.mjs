@@ -11,6 +11,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -19,6 +20,7 @@ import { test } from 'node:test'
 
 const version = '2.5.7'
 const baseUrl = 'https://dark-fo.rest/download'
+const backupUrl = 'https://a.4iox.com/download'
 const rootUrl = `${baseUrl}/${version}/`
 const setupName = `MuaCloud_${version}_x64-setup.exe`
 const dmgName = (arch) => `MuaCloud_${version}_${arch}.dmg`
@@ -120,7 +122,7 @@ function fixture(t) {
   }
   makeMac('x64')
   makeMac('aarch64')
-  const run = (url = baseUrl, includeNotes = true) =>
+  const run = (url = baseUrl, includeNotes = true, backup) =>
     spawnSync(
       process.execPath,
       [
@@ -132,6 +134,7 @@ function fixture(t) {
         '--base-url',
         url,
         ...(includeNotes ? ['--notes-file', notes] : []),
+        ...(backup ? ['--backup-base-url', backup] : []),
       ],
       { encoding: 'utf8' },
     )
@@ -144,6 +147,7 @@ test('archives both identically named macOS bundles and builds Tauri and legacy 
   assert.equal(result.status, 0, result.stderr)
   const data = JSON.parse(read(join(output, 'update.json')))
   assert.equal(data.version, version)
+  assert.equal(existsSync(join(output, 'update-backup.json')), false)
   assert.ok(Number.isFinite(Date.parse(data.pub_date)))
   assert.equal(data.notes, '优化体验\n修复问题')
   const record = (name, source) => {
@@ -178,6 +182,56 @@ test('archives both identically named macOS bundles and builds Tauri and legacy 
   assert.match(run().stderr, /overwrite/)
 })
 
+test('backup feed points to a separate HTTPS host with the same payloads, signatures and release time', (t) => {
+  const { run, output } = fixture(t)
+  const result = run(baseUrl, true, `${backupUrl}/`)
+  assert.equal(result.status, 0, result.stderr)
+  const primary = JSON.parse(read(join(output, 'update.json')))
+  const backup = JSON.parse(read(join(output, 'update-backup.json')))
+  const expected = structuredClone(primary)
+  for (const entry of Object.values(expected.platforms)) {
+    assert.ok(entry.url.startsWith(rootUrl))
+    entry.url = entry.url.replace(baseUrl, backupUrl)
+    assert.ok(entry.url.startsWith(`${backupUrl}/${version}/`))
+    const filename = basename(entry.url)
+    assert.equal(
+      read(join(output, version, `${filename}.sig`)).trim(),
+      entry.signature,
+    )
+  }
+  assert.deepEqual(backup, expected)
+  assert.ok(!read(join(output, 'desktop-update.env')).includes('a.4iox.com'))
+})
+
+test('rejects duplicate hosts, credentials, insecure or unsupported backup origins', (t) => {
+  const { run, output } = fixture(t)
+  for (const backup of [
+    baseUrl,
+    'http://a.4iox.com/download',
+    'https://a.4iox.com:8443/download',
+    'https://a.4iox.com.invalid/download',
+    'https://name@a.4iox.com/download',
+    `${backupUrl}?x=1`,
+  ]) {
+    assert.notEqual(run(baseUrl, true, backup).status, 0)
+  }
+  assert.equal(existsSync(output), false)
+})
+
+test('oversized release notes cannot publish either feed', (t) => {
+  const { run, root, output } = fixture(t)
+  writeFileSync(join(root, 'notes.txt'), 'x'.repeat(256 * 1024))
+  assert.match(run(baseUrl, true, backupUrl).stderr, /Release asset too large/)
+  for (const name of [
+    'update.json',
+    'update-backup.json',
+    'desktop-update.env',
+    version,
+  ]) {
+    assert.equal(existsSync(join(output, name)), false)
+  }
+})
+
 test('supports flat, versioned architecture names and no notes', (t) => {
   const { app, input, output, run } = fixture(t)
   for (const arch of ['x64', 'aarch64'])
@@ -190,6 +244,16 @@ test('supports flat, versioned architecture names and no notes', (t) => {
 })
 
 for (const [name, change, expected] of [
+  [
+    'oversized installer',
+    (f) => truncateSync(f.setup, 350 * 1024 * 1024),
+    /Release asset too large/,
+  ],
+  [
+    'oversized signature',
+    (f) => truncateSync(`${f.setup}.sig`, 256 * 1024),
+    /Release asset too large/,
+  ],
   ['missing DMG', (f) => rmSync(f.dmg('x64')), /Missing artifact/],
   ['missing signature', (f) => rmSync(`${f.setup}.sig`), /Missing signature/],
   [
@@ -268,10 +332,13 @@ for (const [name, change, expected] of [
     mkdirSync(f.output)
     const file = join(f.output, 'update.json')
     writeFileSync(file, 'previous')
-    const result = f.run()
+    const secondary = join(f.output, 'update-backup.json')
+    writeFileSync(secondary, 'previous fallback')
+    const result = f.run(baseUrl, true, backupUrl)
     assert.notEqual(result.status, 0)
     assert.match(result.stderr, expected)
     assert.equal(read(file), 'previous')
+    assert.equal(read(secondary), 'previous fallback')
     assert.ok(!existsSync(join(f.output, version)))
     assert.ok(!existsSync(join(f.output, 'desktop-update.env')))
   })

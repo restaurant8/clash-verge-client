@@ -258,6 +258,7 @@ impl Tray {
             let profiles = profiles.latest_arc();
             if let Some(current_profile_uid) = profiles.get_current()
                 && let Ok(profile) = profiles.get_item(current_profile_uid)
+                && !profile.is_managed_subscription()
             {
                 current_profile_name = match &profile.name {
                     Some(profile_name) => profile_name.to_string(),

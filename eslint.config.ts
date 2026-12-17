@@ -40,7 +40,6 @@ export default defineConfig([
             'eslint.config.ts',
             `vite.config.mts`,
             'scripts/*.mjs',
-            'tests/*.mjs',
             'src/polyfills/*.js',
           ],
         },

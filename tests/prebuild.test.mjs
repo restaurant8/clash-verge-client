@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
 
 import AdmZip from 'adm-zip'
+import { load } from 'js-yaml'
 
 const arm = 'aarch64-apple-darwin'
 const intel = 'x86_64-apple-darwin'
@@ -35,12 +36,37 @@ async function fixtureRuntime() {
       zip.addFile('mihomo.exe', Buffer.from(url))
       return new Response(zip.toBuffer())
     }
-    return new Response('resource')
+    fs.appendFileSync('resources', `${url}\n`)
+    if (url.endsWith('country.mmdb')) {
+      if (FAIL === 'gateway')
+        return new Response('Bad Gateway', { status: 502 })
+      if (FAIL === 'html') return new Response('<html>Unavailable</html>')
+      if (FAIL === 'empty') return new Response('')
+      if (FAIL === 'short')
+        return new Response('short', { headers: { 'content-length': '900' } })
+      return new Response(
+        Buffer.from('fixture\xab\xcd\xefMaxMind.commetadata', 'latin1'),
+      )
+    }
+    if (url.endsWith('.dat')) {
+      return new Response(
+        Buffer.from([10, FAIL === 'truncated' ? 20 : 4, 10, 2, 67, 78]),
+      )
+    }
+    if (url.endsWith('.exe')) {
+      const pe = Buffer.alloc(96)
+      pe.write('MZ')
+      pe.writeUInt32LE(64, 0x3c)
+      if (FAIL !== 'invalid-pe') pe.write('PE', 64)
+      return new Response(pe)
+    }
+    throw new Error(`Unexpected mock request: ${url}`)
   }
   childProcess.execFileSync = (command, args) => {
     if (command === 'rustc') return `host: ${arm}\n`
     assert.equal(command, 'cargo')
     assert.ok(args.includes('--message-format=json-render-diagnostics'))
+    assert.ok(args.includes('--locked'))
     const target = args.includes('--target')
       ? args[args.indexOf('--target') + 1]
       : arm
@@ -173,6 +199,121 @@ if (process.argv[2] === '--fixture') {
     assert.match(
       run([intel], { FAIL: 'artifact' }).stderr,
       /missing from Cargo build/,
+    )
+  })
+
+  test('resource HTTP errors never become cache hits, including after an interrupted older build', (t) => {
+    const { file, run, count } = workspace(t)
+    const mmdb = file('src-tauri/resources/Country.mmdb')
+    assert.match(run([arm], { FAIL: 'gateway' }).stderr, /status 502/)
+    assert.equal(fs.existsSync(mmdb), false)
+    assert.equal(count('resources'), 5)
+    fs.writeFileSync(mmdb, 'Bad Gateway')
+    run([arm])
+    assert.ok(fs.readFileSync(mmdb).includes('MaxMind.com'))
+    assert.equal(count('resources'), 8)
+    const good = fs.readFileSync(mmdb)
+    for (const failure of ['gateway', 'html', 'short', 'empty']) {
+      run([arm, '--force'], { FAIL: failure })
+      assert.deepEqual(fs.readFileSync(mmdb), good)
+      assert.ok(
+        !fs
+          .readdirSync(path.dirname(mmdb))
+          .some((name) => name.startsWith('.resource-')),
+      )
+    }
+    const downloads = count('resources')
+    run([arm])
+    assert.equal(count('resources'), downloads)
+    fs.writeFileSync(mmdb, 'Bad Gateway')
+    run([arm])
+    assert.equal(count('resources'), downloads + 1)
+    assert.deepEqual(fs.readFileSync(mmdb), good)
+  })
+
+  test('resource validation rejects truncated geodata and malformed Windows executables', (t) => {
+    const { file, run } = workspace(t)
+    assert.match(
+      run([arm], { FAIL: 'truncated' }).stderr,
+      /Invalid resource: geosite.dat/,
+    )
+    assert.equal(fs.existsSync(file('src-tauri/resources/geosite.dat')), false)
+    assert.match(
+      run([windows], { FAIL: 'invalid-pe' }).stderr,
+      /Invalid resource: enableLoopback.exe/,
+    )
+    assert.equal(
+      fs.existsSync(file('src-tauri/resources/enableLoopback.exe')),
+      false,
+    )
+    run([windows])
+    assert.equal(
+      fs.readFileSync(file('src-tauri/resources/enableLoopback.exe')).length,
+      96,
+    )
+  })
+
+  test('desktop workflow gates native Windows and Apple builds and publishes the backup feed', () => {
+    const workflow = load(
+      fs.readFileSync(
+        new URL(
+          '../.github/workflows/muacloud-release-desktop.yml',
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+    )
+    const build = workflow.jobs['build-desktop']
+    const gate = build.steps.find((step) =>
+      step.run?.includes('cargo test --workspace'),
+    )
+    assert.ok(gate)
+    assert.ok(
+      build.steps.indexOf(gate) <
+        build.steps.findIndex((step) => step.run?.includes('pnpm tauri build')),
+    )
+    for (const target of [arm, windows]) {
+      assert.ok(
+        build.strategy.matrix.include.some((item) => item.target === target),
+      )
+      assert.ok(gate.if.includes(`matrix.target == '${target}'`))
+    }
+    assert.equal(gate.shell, 'bash')
+    assert.match(gate.run, /set -euo pipefail/)
+    for (const task of ['test', 'clippy']) {
+      const commands = gate.run
+        .split('\n')
+        .filter((line) => line.startsWith(`cargo ${task} `))
+      assert.ok(commands.some((line) => line.includes('--workspace')))
+      assert.ok(
+        commands.some((line) =>
+          line.includes('-p clash_verge_service_ipc --features standalone'),
+        ),
+      )
+      for (const command of commands) {
+        assert.ok(
+          command.includes('--locked') &&
+            command.includes('--target "$RUST_TARGET"'),
+        )
+      }
+    }
+    const publish = workflow.jobs.publish
+    assert.ok(publish.needs.includes('build-desktop'))
+    const generator = publish.steps.find((step) =>
+      step.run?.includes('muacloud-update-manifest.mjs'),
+    )
+    assert.match(
+      generator.run,
+      /--backup-base-url https:\/\/a\.4iox\.com\/download/,
+    )
+    assert.match(generator.run, /sha256sum .*update.json update-backup.json/)
+    const upload = publish.steps.find((step) =>
+      step.run?.includes('gh release create'),
+    )
+    assert.ok(
+      upload.run.includes(
+        'distribution/update.json distribution/update-backup.json',
+      ),
     )
   })
 }

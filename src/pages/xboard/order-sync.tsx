@@ -1,3 +1,4 @@
+import { Box } from '@mui/material'
 import {
   useEffect,
   useLayoutEffect,
@@ -5,16 +6,31 @@ import {
   useRef,
   type PropsWithChildren,
 } from 'react'
+import { useLocation } from 'react-router'
 
 import { useXboard } from '@/providers/xboard-context'
 import { openWebUrl } from '@/services/cmds'
 import { createOrderTracker } from '@/services/xboard/order-tracker'
 
-import { OrderContext } from './use-order-checkout'
+import { CheckoutNotice } from './commerce'
+import { OrderContext, useOrderCheckout } from './use-order-checkout'
 
 // A restart only needs to trigger a fresh lookup for this session. No order
 // number, checkout URL, identity or credentials are persisted here.
 const key = 'xboard.pending-order-session'
+
+const SyncFailureNotice = () => {
+  const { pathname } = useLocation()
+  const { state } = useOrderCheckout()
+  if (
+    state.retry !== 'sync' ||
+    state.severity !== 'warning' ||
+    pathname === '/plans' ||
+    pathname === '/orders'
+  )
+    return null
+  return <CheckoutNotice link />
+}
 
 const SessionOrders = ({ children }: PropsWithChildren) => {
   const context = useXboard()
@@ -84,7 +100,21 @@ const SessionOrders = ({ children }: PropsWithChildren) => {
     return () => window.clearTimeout(timeout)
   }, [tracker, auth, accountHydrated, refreshing, offlineMode, loggedInAt])
 
-  return <OrderContext value={tracker}>{children}</OrderContext>
+  return (
+    <OrderContext value={tracker}>
+      <Box
+        sx={{
+          display: 'flex',
+          flexDirection: 'column',
+          height: '100%',
+          minWidth: 0,
+        }}
+      >
+        <SyncFailureNotice />
+        <Box sx={{ flex: 1, minHeight: 0 }}>{children}</Box>
+      </Box>
+    </OrderContext>
+  )
 }
 
 export const OrderSync = ({ children }: PropsWithChildren) => {

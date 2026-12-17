@@ -396,6 +396,7 @@ impl IProfiles {
         self.items.as_ref().map(|items| {
             items
                 .iter()
+                .filter(|item| !item.is_managed_subscription())
                 .filter_map(|e| {
                     if let (Some(uid), Some(name)) = (e.uid.as_ref(), e.name.as_ref()) {
                         let is_current = self.is_current_profile_index(uid);
@@ -942,6 +943,32 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use tauri_plugin_mihomo::models::Proxy;
+
+    #[test]
+    fn tray_preview_excludes_managed_but_keeps_same_named_imports() {
+        let item = PrfItem {
+            uid: Some("personal".into()),
+            name: Some("MuaCloud 订阅".into()),
+            itype: Some("local".into()),
+            ..PrfItem::default()
+        };
+        let legacy = PrfItem {
+            uid: Some("xboard-subscription-profile".into()),
+            ..item.clone()
+        };
+        let generated = PrfItem {
+            uid: Some("generated".into()),
+            desc: Some("由云端订阅服务生成，连接前会重新校验套餐和节点。".into()),
+            ..item.clone()
+        };
+        let profiles = IProfiles {
+            current: Some("generated".into()),
+            items: Some(vec![legacy, item, generated]),
+        };
+        let visible = profiles.profiles_preview().unwrap_or_default();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].uid.as_str(), "personal");
+    }
 
     fn selected(group: &str, node: &str) -> PrfSelected {
         PrfSelected {

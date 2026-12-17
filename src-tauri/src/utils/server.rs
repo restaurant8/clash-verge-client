@@ -30,6 +30,29 @@ fn is_deep_link(value: &str) -> bool {
     tauri::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "muacloud" | "muacloud-client"))
 }
 
+fn launch_link(mut args: impl Iterator<Item = std::string::String>) -> Option<std::string::String> {
+    args.find(|argument| is_deep_link(argument))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) fn current_launch_link() -> Option<std::string::String> {
+    use crate::core::handle::Handle;
+    use tauri_plugin_deep_link::DeepLinkExt as _;
+    // The plugin records a single-URL launch before app.setup registers its
+    // event listener. With additional CLI flags it records no current URL.
+    let urls = Handle::app_handle()
+        .deep_link()
+        .get_current()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    launch_link(
+        urls.into_iter()
+            .map(std::string::String::from)
+            .chain(std::env::args().skip(1)),
+    )
+}
+
 /// Reserve the listener before startup. Only terminate silently after another
 /// MuaCloud instance acknowledges the request. Never forward a URL to an
 /// unrecognised listener or an HTTP redirect.
@@ -58,14 +81,16 @@ pub async fn check_singleton() -> Result<bool> {
     {
         bail!("端口被其他程序占用，未转发链接");
     }
-    let link = std::env::args().skip(1).find(|arg| is_deep_link(arg));
+    let link = launch_link(std::env::args().skip(1));
     let request = if let Some(param) = link {
         client
             .get(format!("{base}/scheme"))
             .header("X-MuaCloud-Instance", INSTANCE_ID)
             .query(&[("param", param)])
     } else {
-        client.get(format!("{base}/visible"))
+        client
+            .get(format!("{base}/visible"))
+            .header("X-MuaCloud-Instance", INSTANCE_ID)
     };
     let response = request.send().await.map_err(|_| anyhow::anyhow!("客户端唤醒超时"))?;
     if !response.status().is_success() || response.text().await? != "ok" {
@@ -87,18 +112,20 @@ pub fn embed_server() {
         return;
     };
     let identity = warp::path!("commands" / "identity").map(|| INSTANCE_ID.to_owned());
-    let visible = warp::path!("commands" / "visible").and_then(|| async {
-        logging!(info, Type::Window, "检测到从单例模式恢复应用窗口");
-        if !lightweight::exit_lightweight_mode().await {
-            WindowManager::show_main_window().await;
-        } else {
-            logging!(error, Type::Window, "轻量模式退出失败，无法恢复应用窗口");
-        };
-        Ok::<_, warp::Rejection>(warp::reply::with_status::<std::string::String>(
-            "ok".to_string(),
-            warp::http::StatusCode::OK,
-        ))
-    });
+    let visible = warp::path!("commands" / "visible")
+        .and(warp::header::exact("x-muacloud-instance", INSTANCE_ID))
+        .and_then(|| async {
+            logging!(info, Type::Window, "检测到从单例模式恢复应用窗口");
+            if !lightweight::exit_lightweight_mode().await {
+                WindowManager::show_main_window().await;
+            } else {
+                logging!(error, Type::Window, "轻量模式退出失败，无法恢复应用窗口");
+            };
+            Ok::<_, warp::Rejection>(warp::reply::with_status::<std::string::String>(
+                "ok".to_string(),
+                warp::http::StatusCode::OK,
+            ))
+        });
 
     let pac = warp::path!("commands" / "pac").and_then(|| async move {
         let verge_config = Config::verge().await;
@@ -164,6 +191,16 @@ pub fn shutdown_embedded_server() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cold_and_warm_launch_select_at_most_one_supported_url() {
+        let first = "muacloud-client://install-config?name=demo&url=https%3A%2F%2Fexample.test";
+        let args = ["--silent", "https://example.test", first, first]
+            .into_iter()
+            .map(str::to_owned);
+        assert_eq!(super::launch_link(args).as_deref(), Some(first));
+        assert!(super::launch_link(std::iter::once("--silent".to_owned())).is_none());
+    }
+
     #[test]
     fn only_forward_registered_schemes() {
         for scheme in ["muacloud", "muacloud-client"] {

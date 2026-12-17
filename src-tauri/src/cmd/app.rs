@@ -36,8 +36,40 @@ pub async fn open_logs_dir() -> CmdResult<()> {
 
 /// 打开网页链接
 #[tauri::command]
-pub async fn open_web_url(url: String) -> CmdResult<()> {
-    open_external(url.to_string()).await
+pub async fn open_web_url(window: tauri::WebviewWindow, url: String) -> CmdResult<()> {
+    open_external(web_target(window.label(), &url)?).await
+}
+
+fn web_target(label: &str, raw: &str) -> CmdResult<std::string::String> {
+    if label != "main" || raw.chars().any(char::is_control) {
+        return Err("无权打开链接".into());
+    }
+    let parsed = tauri::Url::parse(raw).map_err(|_| "无效网页地址")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("仅允许打开网页地址".into());
+    }
+    Ok(parsed.into())
+}
+
+#[test]
+fn only_the_main_window_can_open_http_pages() {
+    assert!(web_target("main", "http://127.0.0.1:9090/ui").is_ok());
+    assert!(web_target("main", "https://example.test/checkout?q=a%20b").is_ok());
+    assert!(web_target("support", "https://example.test").is_err());
+    for url in [
+        "file:///example",
+        "javascript:void(0)",
+        "muacloud://test",
+        "https://a@b.test/",
+        "https://a.test/\n",
+        "relative/path",
+    ] {
+        assert!(web_target("main", url).is_err());
+    }
 }
 
 /// 打开/关闭开发者工具

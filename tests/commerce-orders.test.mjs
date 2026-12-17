@@ -215,6 +215,7 @@ test('terminal refresh failures retry account sync only, then ignore focus', asy
   await tracker.continuePayment('A', '1')
   await tracker.resume()
   assert.equal(snapshot().retry, 'sync')
+  assert.equal(snapshot().severity, 'warning')
   assert.match(snapshot().message, /同步失败/)
   refreshed = true
   await tracker.retry()

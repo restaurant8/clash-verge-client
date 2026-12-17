@@ -6,20 +6,16 @@ use clash_verge_logging::{Type, logging};
 use std::env;
 use tauri_plugin_clipboard_manager::ClipboardExt as _;
 
+const fn should_close_connections(requested: bool, auto_close: bool, result: &anyhow::Result<()>) -> bool {
+    !requested && auto_close && result.is_ok()
+}
+
 /// Toggle system proxy on/off
 pub async fn toggle_system_proxy() -> bool {
     let verge = Config::verge().await;
-    let current = verge.latest_arc().enable_system_proxy.unwrap_or(false);
-    let auto_close_connection = verge.latest_arc().auto_close_connection.unwrap_or(false);
-
-    // 如果当前系统代理即将关闭，且自动关闭连接设置为true，则关闭所有连接
-    if current
-        && auto_close_connection
-        && let Err(err) = handle::Handle::mihomo().await.close_all_connections().await
-    {
-        logging!(error, Type::ProxyMode, "Failed to close all connections: {err}");
-    }
-
+    let snapshot = verge.data_arc();
+    let current = snapshot.enable_system_proxy.unwrap_or(false);
+    let auto_close_connection = snapshot.auto_close_connection.unwrap_or(false);
     let requested = !current;
     let patch_result = super::patch_verge(
         &IVerge {
@@ -29,6 +25,12 @@ pub async fn toggle_system_proxy() -> bool {
         false,
     )
     .await;
+
+    if should_close_connections(requested, auto_close_connection, &patch_result)
+        && let Err(err) = handle::Handle::mihomo().await.close_all_connections().await
+    {
+        logging!(error, Type::ProxyMode, "Failed to close all connections: {err}");
+    }
 
     match patch_result {
         Ok(_) => {
@@ -115,5 +117,19 @@ pub async fn copy_clash_env() {
 
     if clipboard.write_text(&export_text).is_err() {
         logging!(error, Type::ProxyMode, "Failed to write to clipboard");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_close_connections;
+
+    #[test]
+    fn connections_close_only_after_successful_opted_in_disconnect() {
+        let failed = Err(anyhow::anyhow!("could not disable system proxy"));
+        assert!(!should_close_connections(false, true, &failed));
+        assert!(!should_close_connections(true, true, &Ok(())));
+        assert!(!should_close_connections(false, false, &Ok(())));
+        assert!(should_close_connections(false, true, &Ok(())));
     }
 }

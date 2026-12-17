@@ -69,12 +69,19 @@ test('share only an active code with a clean web URL and the Android fallback or
     buildInviteLink(config, code),
     'https://site.example.org/#/register?code=a%2BB%23',
   )
+  config.remoteConfig.invite_domain = 'http://insecure.example.org'
+  assert.equal(
+    buildInviteLink(config, code),
+    'https://site.example.org/#/register?code=a%2BB%23',
+  )
   config.remoteConfig.official_url = 'file:///tmp'
   assert.equal(
     buildInviteLink(config, code),
     'https://api.example.org/#/register?code=a%2BB%23',
   )
   assert.equal(buildInviteLink(config, ''), '')
+  config.activeApiDomain = 'http://api.example.org'
+  assert.equal(buildInviteLink(config, code), '')
 })
 
 test('credential migration waits for native storage and serializes opt-out', async (t) => {
@@ -210,6 +217,10 @@ test('home only advertises an available mode and never presents simultaneous act
       for (const available of [false, true]) {
         const actual = getHomeProxyState(system, requested, available)
         assert.equal(actual.active, system || (requested && available))
+        assert.equal(actual.needsTunReset, requested && !available)
+        if (!available) assert.match(actual.help, /安装服务/)
+        else if (requested) assert.match(actual.help, /打开「系统代理」/)
+        else assert.match(actual.help, /打开「网卡代理」/)
         assert.match(actual.guidance, available ? /自动关闭另一项/ : /安装服务/)
         if (actual.active) {
           assert.match(
@@ -219,5 +230,22 @@ test('home only advertises an available mode and never presents simultaneous act
         } else assert.equal(actual.hint, '')
       }
     }
+  }
+})
+
+test('home retry hints match the failure without exposing raw diagnostics', async () => {
+  const { getHomeRetryHint } = await import('../src/pages/xboard/home-state.ts')
+  assert.match(
+    getHomeRetryHint('获取线路失败，请检查网络后重试'),
+    /获取线路失败/,
+  )
+  assert.match(getHomeRetryHint('请求超时'), /超时/)
+  assert.match(getHomeRetryHint('订阅配置生成失败'), /订阅加载失败/)
+  for (const message of [
+    'token=test',
+    'failed to fetch https://example.invalid?token=test',
+    '网络超时 test',
+  ]) {
+    assert.doesNotMatch(getHomeRetryHint(message), /test|https:|token/)
   }
 })

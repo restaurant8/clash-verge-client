@@ -14,28 +14,62 @@
   const sitekey = settings.get('key')
   const type = settings.get('type')
   const target = settings.get('parent')
-  const notify = (token, error = false) => {
-    window.parent.postMessage({type:'muacloud-captcha', token, error}, target === 'null' ? '*' : target)
+  const post = data => window.parent.postMessage(
+    {type:'muacloud-captcha', ...data}, target === 'null' ? '*' : target
+  )
+  const fail = () => post({token:'', error:true})
+  const solve = token => post({token})
+  // The v2 challenge is positioned outside the checkbox. Observe its frame
+  // without reading its cross-origin contents. The host form scrolls normally.
+  function watchChallenge() {
+    if (!window.MutationObserver) return
+    let last = 0
+    const measure = () => {
+      let height = 82
+      for (const frame of document.querySelectorAll('iframe')) {
+        const rect = frame.getBoundingClientRect()
+        if (rect.width && rect.height && rect.right > 0 && rect.bottom > 0 &&
+            getComputedStyle(frame).visibility === 'visible') {
+          height = Math.max(height,Math.ceil(rect.bottom + 4))
+        }
+      }
+      height = Math.min(800, height)
+      if (height !== last) post({height})
+      last = height
+    }
+    new MutationObserver(measure).observe(document.body, {
+      childList:true, subtree:true, attributes:true,
+      attributeFilter:['style','class','width','height','hidden']
+    })
+    if (window.ResizeObserver) new ResizeObserver(measure).observe(document.body)
+    measure()
   }
-  const fail = () => notify('', true)
   function init() {
-    const config = { sitekey, callback: token => notify(token), 'expired-callback': fail, 'error-callback': fail }
+    const config = {sitekey, callback:solve, 'expired-callback':fail, 'error-callback':fail}
     if (type === 'turnstile') {
       window.turnstile.render('#challenge',config)
-    } else if (type === 'recaptcha-v3') {
-      window.grecaptcha.ready(() => {
-        window.grecaptcha.execute(sitekey,{action:'register'}).then(token => notify(token)).catch(fail)
-      })
-    } else {
-      window.grecaptcha.render('challenge',config)
+      post({ready:true})
+      return
     }
+    // The network script load event can precede the provider's dependencies.
+    window.grecaptcha.ready(() => {
+      try {
+        if (type === 'recaptcha-v3') {
+          window.grecaptcha.execute(sitekey,{action:'register'}).then(solve).catch(fail)
+        } else {
+          window.grecaptcha.render('challenge',config)
+          post({ready:true})
+          watchChallenge()
+        }
+      } catch { fail() }
+    })
   }
   if (sitekey && target && window.parent !== window) {
     const script = document.createElement('script')
     script.src = type === 'turnstile'
       ? 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
       : 'https://www.google.com/recaptcha/api.js?render=' + (type==='recaptcha-v3'?encodeURIComponent(sitekey):'explicit')
-    script.onload = () => { try { if (type !== 'recaptcha-v3') notify(''); init() } catch { fail() } }
+    script.onload = () => { try { init() } catch { fail() } }
     script.onerror = fail
     document.head.appendChild(script)
   }

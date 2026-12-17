@@ -423,3 +423,15 @@ test('transport enforces byte limits, blocks redirects and honors cancellation',
   )
   assert.equal(requests.length, 2)
 })
+
+test('response without a stream reader enforces the same UTF-8 byte limit', async () => {
+  respond = () => ({
+    status: 200,
+    body: null,
+    headers: new Headers(),
+    text: async () => '中',
+  })
+  const exact = await xboardFetch(primary, { maxBytes: 3 })
+  assert.equal(await exact.text(), '中')
+  await assert.rejects(() => xboardFetch(primary, { maxBytes: 2 }), /过大/)
+})

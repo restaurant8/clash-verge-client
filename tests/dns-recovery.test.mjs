@@ -58,9 +58,7 @@ test('only an explicit empty DNS mapping clears the last working policy', async 
 })
 
 // No system network utility is present on PATH, even if a mock fails.
-test('macOS DNS restoration follows the saved service and keeps failed snapshots', {
-  skip: process.platform === 'win32',
-}, (t) => {
+const mockDns = (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'muacloud-dns-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   for (const name of ['awk', 'head', 'tail', 'mv', 'mktemp', 'rm', 'dirname']) {
@@ -78,7 +76,14 @@ test('macOS DNS restoration follows the saved service and keeps failed snapshots
     `
     read -r query
     case $query in
-      *Global/IPv4) echo "PrimaryService : $ACTIVE" ;;
+      *Global/IPv4)
+        if [[ $MODE == offline ]]; then exit 3; fi
+        if [[ $MODE == ipv6-missing-key ]]; then echo 'No such key'; exit 1; fi
+        if [[ $MODE == ipv6 ]]; then echo 'No such key'; else echo "PrimaryService : $ACTIVE"; fi
+        ;;
+      *Global/IPv6)
+        if [[ $MODE == ipv6* ]]; then echo "PrimaryService : $ACTIVE"; else echo 'No such key'; fi
+        ;;
       *Service/wifi-id) echo 'UserDefinedName : Home Wi-Fi' ;;
       *Service/eth-id) echo 'UserDefinedName : Ethernet' ;;
       *) exit 1 ;;
@@ -90,6 +95,8 @@ test('macOS DNS restoration follows the saved service and keeps failed snapshots
     `
     case "$1" in
       -getdnsservers)
+        if [[ $MODE == unreadable ]]; then exit 9; fi
+        if [[ $MODE == invalid ]]; then echo bad; exit 0; fi
         if [[ -s "$2" ]]; then head "$2"; else echo "There aren't any DNS Servers set on $2.";fi
         ;;
       -setdnsservers)
@@ -123,20 +130,103 @@ test('macOS DNS restoration follows the saved service and keeps failed snapshots
   const ethernet = join(cwd, 'Ethernet')
   const initial = '1.1.1.1\n2001:db8::1\n'
   writeFileSync(wifi, initial)
-  assert.equal(run(true, 'wifi-id'), 0)
-  assert.equal(run(true, 'wifi-id'), 0)
-  assert.equal(readFileSync(wifi, 'utf8'), '114.114.114.114\n')
-  assert.equal(run(false, 'eth-id', 'reject'), 7)
-  assert.ok(existsSync(record))
-  assert.notEqual(run(false, 'eth-id', 'ignored'), 0)
-  assert.ok(existsSync(record))
-  assert.equal(run(false, 'eth-id'), 0)
-  assert.equal(readFileSync(wifi, 'utf8'), initial)
-  assert.ok(!existsSync(ethernet))
-  assert.ok(!existsSync(record))
-  assert.equal(run(true, 'eth-id'), 0)
-  assert.equal(run(false, 'wifi-id'), 0)
-  assert.equal(readFileSync(ethernet, 'utf8'), '')
-  assert.notEqual(run(true, 'missing'), 0)
-  assert.ok(!existsSync(record))
-})
+  return { run, record, wifi, ethernet, initial }
+}
+
+const unix = { skip: process.platform === 'win32' }
+
+test(
+  'macOS DNS restoration follows the saved service and keeps failed snapshots',
+  unix,
+  (t) => {
+    const { run, record, wifi, ethernet, initial } = mockDns(t)
+    assert.equal(run(true, 'wifi-id'), 0)
+    assert.equal(run(true, 'wifi-id'), 0)
+    assert.equal(readFileSync(wifi, 'utf8'), '114.114.114.114\n')
+    assert.equal(run(false, 'eth-id', 'reject'), 7)
+    assert.ok(existsSync(record))
+    assert.notEqual(run(false, 'eth-id', 'ignored'), 0)
+    assert.ok(existsSync(record))
+    assert.equal(run(false, 'eth-id'), 0)
+    assert.equal(readFileSync(wifi, 'utf8'), initial)
+    assert.ok(!existsSync(ethernet))
+    assert.ok(!existsSync(record))
+    assert.equal(run(true, 'eth-id'), 0)
+    assert.equal(run(false, 'wifi-id'), 0)
+    assert.equal(readFileSync(ethernet, 'utf8'), '')
+    assert.notEqual(run(true, 'missing'), 0)
+    assert.ok(!existsSync(record))
+  },
+)
+
+test(
+  'external DNS changes survive reloading, disconnect and the next session',
+  unix,
+  (t) => {
+    const { run, record, wifi } = mockDns(t)
+    for (const external of ['8.8.8.8\n', '2001:db8::8\n', '']) {
+      assert.equal(run(true, 'wifi-id'), 0)
+      writeFileSync(wifi, external)
+      // An ordinary config refresh must not reassert ownership.
+      assert.equal(run(true, 'wifi-id'), 0)
+      assert.equal(readFileSync(wifi, 'utf8'), external)
+      assert.equal(run(false, 'wifi-id'), 0)
+      assert.equal(readFileSync(wifi, 'utf8'), external)
+      assert.ok(!existsSync(record))
+      assert.equal(run(true, 'wifi-id'), 0)
+      assert.equal(readFileSync(wifi, 'utf8'), '114.114.114.114\n')
+      assert.equal(run(false, 'wifi-id'), 0)
+      assert.equal(readFileSync(wifi, 'utf8'), external)
+    }
+  },
+)
+
+test(
+  'DNS read errors leave the snapshot available for a verified retry',
+  unix,
+  (t) => {
+    const { run, record, wifi, initial } = mockDns(t)
+    assert.equal(run(true, 'wifi-id'), 0)
+    const snapshot = readFileSync(record, 'utf8')
+    for (const mode of ['invalid', 'unreadable']) {
+      assert.notEqual(run(false, 'wifi-id', mode), 0)
+      assert.notEqual(run(true, 'wifi-id', mode), 0)
+      assert.equal(readFileSync(record, 'utf8'), snapshot)
+    }
+    assert.notEqual(run(true, 'wifi-id', 'offline'), 0)
+    assert.equal(readFileSync(record, 'utf8'), snapshot)
+    assert.equal(run(false, 'wifi-id'), 0)
+    assert.equal(readFileSync(wifi, 'utf8'), initial)
+  },
+)
+
+test(
+  'IPv6-only routing leaves DNS alone and releases any previous IPv4 override',
+  unix,
+  (t) => {
+    const { run, record, wifi, ethernet, initial } = mockDns(t)
+    const ipv6 = '2001:db8::23\n'
+    writeFileSync(ethernet, ipv6)
+    assert.equal(run(true, 'eth-id', 'ipv6'), 0)
+    assert.ok(!existsSync(record))
+    assert.equal(run(true, 'wifi-id'), 0)
+    assert.equal(run(true, 'eth-id', 'ipv6'), 0)
+    assert.equal(readFileSync(ethernet, 'utf8'), ipv6)
+    assert.equal(readFileSync(wifi, 'utf8'), initial)
+    assert.ok(!existsSync(record))
+  },
+)
+
+test(
+  'switching to IPv6 preserves a third-party override on the previous service',
+  unix,
+  (t) => {
+    const { run, record, wifi, ethernet } = mockDns(t)
+    assert.equal(run(true, 'wifi-id'), 0)
+    writeFileSync(wifi, '8.8.8.8\n2001:db8::8\n')
+    assert.equal(run(true, 'eth-id', 'ipv6-missing-key'), 0)
+    assert.equal(readFileSync(wifi, 'utf8'), '8.8.8.8\n2001:db8::8\n')
+    assert.ok(!existsSync(ethernet))
+    assert.ok(!existsSync(record))
+  },
+)

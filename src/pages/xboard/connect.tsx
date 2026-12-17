@@ -506,6 +506,7 @@ const CaptchaControl = ({
   const [src, setSrc] = useState('')
   const [retry, setRetry] = useState(0)
   const [failed, setFailed] = useState(false)
+  const [challengeHeight, setChallengeHeight] = useState(82)
   useEffect(() => {
     if (!settings.captchaEnabled || !siteKey) return
     let disposed = false
@@ -527,7 +528,17 @@ const CaptchaControl = ({
         event.data?.type !== 'muacloud-captcha'
       )
         return
+      if (
+        typeof event.data.height === 'number' &&
+        Number.isFinite(event.data.height)
+      ) {
+        setChallengeHeight(
+          Math.min(800, Math.max(82, Math.ceil(event.data.height))),
+        )
+        return
+      }
       window.clearTimeout(timer)
+      if (event.data.ready === true) return
       if (event.data.error || typeof event.data.token !== 'string') {
         fail()
         return
@@ -587,7 +598,8 @@ const CaptchaControl = ({
           style={{
             border: 0,
             width: '100%',
-            height: settings.captchaType === 'recaptcha-v3' ? 65 : 82,
+            height:
+              settings.captchaType === 'recaptcha-v3' ? 65 : challengeHeight,
           }}
           src={src}
         />
@@ -597,6 +609,7 @@ const CaptchaControl = ({
           onClick={() => {
             onError('')
             setSrc('')
+            setChallengeHeight(82)
             setFailed(false)
             setRetry((value) => value + 1)
           }}

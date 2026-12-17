@@ -14,8 +14,15 @@ const readBody = async (
   limit: number,
   signal: AbortSignal,
 ) => {
-  const reader = response.body?.getReader()
-  if (!reader) return response.text()
+  const reader = response.body?.getReader?.()
+  if (!reader) {
+    const text = await response.text()
+    signal.throwIfAborted()
+    if (new TextEncoder().encode(text).byteLength > limit) {
+      throw new Error('服务端响应过大')
+    }
+    return text
+  }
   const cancel = () => {
     void reader.cancel().catch(() => {})
   }

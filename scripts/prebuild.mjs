@@ -235,28 +235,30 @@ async function downloadFile(url, outPath) {
     method: 'GET',
     headers: { 'Content-Type': 'application/octet-stream' },
   })
-  if (!response.ok) {
-    const body = await response.text().catch(() => '')
-    // 将 body 写到文件以便排查（可通过临时目录查看）
-    await fsp.mkdir(path.dirname(outPath), { recursive: true })
-    await fsp.writeFile(outPath, body)
+  if (response.status !== 200) {
     throw new Error(`Failed to download ${url}: status ${response.status}`)
   }
-
   const buf = Buffer.from(await response.arrayBuffer())
+  const length = response.headers.get('content-length')
+  if (
+    !buf.length ||
+    (length !== null &&
+      !response.headers.has('content-encoding') &&
+      Number(length) !== buf.length)
+  ) {
+    throw new Error(`Empty or incomplete download: ${url}`)
+  }
   await fsp.mkdir(path.dirname(outPath), { recursive: true })
 
   // 简单 magic 字节检查
   if (url.endsWith('.gz') || url.endsWith('.tgz')) {
     if (!(buf[0] === 0x1f && buf[1] === 0x8b)) {
-      await fsp.writeFile(outPath, buf)
       throw new Error(
         `Downloaded file for ${url} is not a valid gzip (magic mismatch).`,
       )
     }
   } else if (url.endsWith('.zip')) {
     if (!(buf[0] === 0x50 && buf[1] === 0x4b)) {
-      await fsp.writeFile(outPath, buf)
       throw new Error(
         `Downloaded file for ${url} is not a valid zip (magic mismatch).`,
       )
@@ -345,6 +347,76 @@ async function resolveSidecar(binInfo) {
   }
 }
 
+// GeoIPList and GeoSiteList are repeated field #1 messages. Check that all
+// records fit in the downloaded buffer, including the final one.
+function isGeoList(data) {
+  let offset = 0
+  while (offset < data.length) {
+    if (data[offset++] !== 0x0a) return false
+    let size = 0
+    for (let shift = 0; ; shift += 7) {
+      if (shift > 28 || offset >= data.length) return false
+      const byte = data[offset++]
+      size += (byte & 0x7f) * 2 ** shift
+      if (byte < 0x80) break
+    }
+    if (!size || size > data.length - offset) return false
+    offset += size
+  }
+  return offset > 0
+}
+
+function validResource(file, data) {
+  if (file === 'Country.mmdb') {
+    const marker = Buffer.from('\xab\xcd\xefMaxMind.com', 'latin1')
+    const index = data.lastIndexOf(marker)
+    return (
+      index > 0 &&
+      index >= data.length - 128 * 1024 &&
+      index + marker.length < data.length
+    )
+  }
+  if (file === 'enableLoopback.exe') {
+    if (data.length < 64 || data.toString('ascii', 0, 2) !== 'MZ') return false
+    const pe = data.readUInt32LE(0x3c)
+    return pe >= 64 && pe + 4 <= data.length && data.readUInt32LE(pe) === 0x4550
+  }
+  if (file === 'geosite.dat' || file === 'geoip.dat') return isGeoList(data)
+  throw new Error(`Unsupported resource: ${file}`)
+}
+
+async function downloadResource(url, target) {
+  const file = path.basename(target)
+  if (!FORCE) {
+    const cached = (await loadHashCache())[target]
+    if (cached) {
+      const data = await fsp.readFile(target).catch(() => null)
+      if (
+        data &&
+        validResource(file, data) &&
+        createHash('sha256').update(data).digest('hex') === cached
+      ) {
+        log_success(`Verified cached resource: ${file}`)
+        return
+      }
+    }
+  }
+  // A failed refresh must leave both the previous file and its hash untouched.
+  // Stage on the same filesystem so the final rename is atomic.
+  const stage = await fsp.mkdtemp(path.join(path.dirname(target), '.resource-'))
+  try {
+    const candidate = path.join(stage, file)
+    await downloadFile(url, candidate)
+    if (!validResource(file, await fsp.readFile(candidate))) {
+      throw new Error(`Invalid resource: ${file}`)
+    }
+    await fsp.rename(candidate, target)
+    await updateHashCache(target)
+  } finally {
+    await fsp.rm(stage, { recursive: true, force: true })
+  }
+}
+
 async function resolveResource(binInfo) {
   const { file, downloadURL, localPath, dir } = binInfo
   const baseDir = dir ?? RESOURCES_DIR
@@ -356,13 +428,8 @@ async function resolveResource(binInfo) {
   }
 
   if (downloadURL) {
-    if (!FORCE && fs.existsSync(targetPath)) {
-      log_success(`"${file}" already exists, skipping download`)
-      return
-    }
     await fsp.mkdir(baseDir, { recursive: true })
-    await downloadFile(downloadURL, targetPath)
-    await updateHashCache(targetPath)
+    await downloadResource(downloadURL, targetPath)
   }
 
   if (localPath) {
@@ -457,6 +524,7 @@ async function resolveServiceBundle() {
     'cargo',
     [
       'build',
+      '--locked',
       '-p',
       'clash_verge_service_ipc',
       '--features',

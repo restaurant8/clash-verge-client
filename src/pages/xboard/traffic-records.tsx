@@ -36,9 +36,13 @@ const TrafficRecordsPage = () => {
     appConfig?.features?.enable_traffic_log,
   )
   useEffect(() => {
-    if (session && featureEnabled)
-      void loadTrafficLogs().catch(() => setFailed(true))
-  }, [loadTrafficLogs, session, featureEnabled])
+    // A cache hit after a failed manual refresh is not a successful reload.
+    if (!session || !featureEnabled || resourceCache.trafficLogs) return
+    void loadTrafficLogs().then(
+      () => setFailed(false),
+      () => setFailed(true),
+    )
+  }, [session, loadTrafficLogs, resourceCache.trafficLogs, featureEnabled])
 
   const refreshLogs = useLockFn(async () => {
     setRefreshingLogs(true)

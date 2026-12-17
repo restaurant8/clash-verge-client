@@ -160,19 +160,27 @@ jobs:
       - name: Prepare Sidecars and Resources
         run: pnpm run prebuild ${{ matrix.target }}
 
-      - name: Check client and run workspace tests
+      - name: Check frontend and release tooling
         if: matrix.target == 'aarch64-apple-darwin'
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
           node --test tests/*.test.mjs
           pnpm exec tsc --noEmit
           pnpm exec eslint -c eslint.config.ts --max-warnings=0 src
-          cargo test --workspace --locked
-          cargo test --locked -p clash_verge_service_ipc --features standalone --lib
-          cargo clippy --workspace --locked --all-targets
-          cargo clippy --locked -p clash_verge_service_ipc --features standalone --all-targets
+
+      - name: Run native Rust tests and Clippy
+        if: matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
+        # Git Bash and macOS bash both stop on the first failing command.
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked --target "$RUST_TARGET"
+          cargo test --locked -p clash_verge_service_ipc --features standalone --lib --target "$RUST_TARGET"
+          cargo clippy --workspace --locked --all-targets --target "$RUST_TARGET"
+          cargo clippy --locked -p clash_verge_service_ipc --features standalone --all-targets --target "$RUST_TARGET"
 
       - name: Build Tauri Bundle
         env:
@@ -219,9 +227,10 @@ jobs:
           node scripts/muacloud-update-manifest.mjs \
             --input artifacts --output distribution \
             --base-url https://dark-fo.rest/download \
+            --backup-base-url https://a.4iox.com/download \
             --notes-file docs/desktop-release-notes.md
           cd distribution
-          sha256sum "$VERSION"/* update.json desktop-update.env > SHA256SUMS
+          sha256sum "$VERSION"/* update.json update-backup.json desktop-update.env > SHA256SUMS
 
       - name: Save the verified upload directory
         uses: actions/upload-artifact@v4
@@ -245,7 +254,7 @@ jobs:
           gh release create "$RELEASE_TAG" \
             --repo "$PUBLIC_RELEASE_REPOSITORY" --draft --prerelease="$PRERELEASE" \
             --title "MuaCloud $RELEASE_TAG" --notes-file docs/desktop-release-notes.md \
-            distribution/"$VERSION"/* distribution/update.json distribution/desktop-update.env distribution/SHA256SUMS
+            distribution/"$VERSION"/* distribution/update.json distribution/update-backup.json distribution/desktop-update.env distribution/SHA256SUMS
           gh release edit "$RELEASE_TAG" --repo "$PUBLIC_RELEASE_REPOSITORY" --draft=false
 
       - name: Upload Bundle to Telegram

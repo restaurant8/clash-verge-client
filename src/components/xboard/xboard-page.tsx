@@ -19,7 +19,8 @@ export const XboardPage = ({
         minWidth: 0,
         height: '100%',
         overflow: 'auto',
-        p: 2.25,
+        boxSizing: 'border-box',
+        p: 'clamp(16px, 2.5vw, 32px)',
         bgcolor: 'var(--page-background-color)',
       }}
     >
@@ -27,7 +28,8 @@ export const XboardPage = ({
         direction="row"
         spacing={2}
         sx={{
-          mb: 2,
+          mb: 2.25,
+          flexWrap: 'wrap',
           alignItems: 'center',
           justifyContent: 'space-between',
           minWidth: 0,
@@ -35,11 +37,24 @@ export const XboardPage = ({
         data-tauri-drag-region="true"
       >
         <Box sx={{ minWidth: 0 }} data-tauri-drag-region="true">
-          <Typography variant="h5" sx={{ fontWeight: 900, lineHeight: 1.15 }}>
+          <Typography
+            variant="h5"
+            component="h1"
+            sx={{
+              fontSize: 23,
+              fontWeight: 750,
+              lineHeight: 1.3,
+              letterSpacing: '-.4px',
+            }}
+          >
             {title}
           </Typography>
           {subtitle && (
-            <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25 }}>
+            <Typography
+              variant="body2"
+              color="text.secondary"
+              sx={{ mt: 0.5, fontSize: 13 }}
+            >
               {subtitle}
             </Typography>
           )}

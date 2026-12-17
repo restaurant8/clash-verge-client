@@ -140,6 +140,9 @@ mod app_init {
             cmd::open_app_dir,
             cmd::open_logs_dir,
             cmd::open_web_url,
+            cmd::remembered_login,
+            crate::core::updater::check_desktop_update,
+            crate::core::updater::install_desktop_update,
             cmd::open_core_dir,
             cmd::get_portable_flag,
             cmd::get_network_interfaces,
@@ -415,6 +418,10 @@ pub fn run() {
         std::process::exit(1);
     });
 
+    if cfg!(windows) {
+        module::responsiveness::start(app.handle().clone());
+    }
+
     app.run(|app_handle, e| match e {
         tauri::RunEvent::Ready | tauri::RunEvent::Resumed => {
             if core::handle::Handle::global().is_exiting() {
@@ -436,9 +443,7 @@ pub fn run() {
         tauri::RunEvent::Exit => AsyncHandler::block_on(async {
             // Windows session ending currently reaches Tao as WM_ENDSESSION and
             // destroys the loop without a preventable ExitRequested event.
-            if !handle::Handle::global().is_exiting() {
-                feat::quit().await;
-            }
+            feat::finish_exit().await;
             logging!(info, Type::System, "Application exited");
         }),
         #[allow(unused_variables)]
@@ -448,9 +453,8 @@ pub fn run() {
             } else if code.is_none() {
                 api.prevent_exit();
                 if !handle::Handle::global().is_exiting() {
-                    AsyncHandler::block_on(async {
-                        feat::quit().await;
-                    });
+                    // Keep the event loop responsive while waiting for the core and OS.
+                    AsyncHandler::spawn(|| async { feat::quit().await });
                 }
             }
         }

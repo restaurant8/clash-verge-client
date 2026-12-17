@@ -39,22 +39,45 @@ async fn persist_proxy_disabled() {
     logging!(info, Type::System, "已将系统代理/TUN 开关持久化为关闭");
 }
 
-pub async fn quit() {
-    logging!(debug, Type::System, "启动退出流程");
-    // 设置退出标志
-    handle::Handle::global().set_is_exiting();
+// The event loop may receive Exit directly during Windows logoff/shutdown.
+// A stored permit lets that final callback join an already running cleanup.
+static EXIT_CLEANED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-    // 看门狗：即使后续某一步清理卡死，也保证进程一定会结束。否则内嵌的单例服务器
-    // 会一直占用端口，导致再次打开应用“没有反应”（见 utils::server::check_singleton），
-    // 同时内核进程残留无法清理。正常退出时本线程会随进程一起结束，不会触发。
+pub(super) fn mark_exit_cleaned() {
+    EXIT_CLEANED.notify_one();
+}
+
+pub async fn quit() {
+    if !handle::Handle::global().try_begin_exit() {
+        return;
+    }
+    // No helper processes here, even on timeout. Windows closes the sidecar's
+    // KILL_ON_JOB_CLOSE handle when we exit. The service owns its own child.
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(8));
-        logging!(warn, Type::System, "退出超时，强制结束进程");
-        #[cfg(target_os = "windows")]
-        kill_stray_cores();
-        std::process::exit(0);
+        std::process::exit(1);
     });
+    let success = cleanup_before_exit().await;
+    mark_exit_cleaned();
+    handle::Handle::app_handle().exit(if success { 0 } else { 1 });
+}
 
+/// Exit cannot be prevented. Never request another exit from inside this callback.
+pub async fn finish_exit() {
+    let cleanup = async {
+        if handle::Handle::global().try_begin_exit() {
+            cleanup_before_exit().await;
+        } else {
+            EXIT_CLEANED.notified().await;
+        }
+    };
+    if timeout(Duration::from_secs(4), cleanup).await.is_err() {
+        logging!(warn, Type::System, "系统退出清理超时，结束等待");
+    }
+}
+
+async fn cleanup_before_exit() -> bool {
+    logging!(debug, Type::System, "启动退出流程");
     utils::server::shutdown_embedded_server();
 
     // 先记录退出前的真实开关状态供 OS 级清理使用，再把开关持久化为关闭，
@@ -76,28 +99,7 @@ pub async fn quit() {
         if cleanup_result { 0 } else { 1 }
     );
 
-    // 兜底：清理可能未被子进程句柄管理到的残留内核（例如上次异常退出留下的孤儿进程，
-    // 或 stop_core 超时未杀干净的情况），避免 muacloud-mihomo.exe 不断累积。
-    #[cfg(target_os = "windows")]
-    kill_stray_cores();
-
-    let app_handle = handle::Handle::app_handle();
-    app_handle.exit(if cleanup_result { 0 } else { 1 });
-}
-
-/// Best-effort kill of our own stray mihomo cores by image name (Windows).
-/// Only targets the cores this app spawns; foreign cores (e.g. a separately
-/// installed Clash Verge's `verge-mihomo.exe`) are intentionally left alone.
-#[cfg(target_os = "windows")]
-fn kill_stray_cores() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    for image in ["muacloud-mihomo.exe", "muacloud-mihomo-alpha.exe"] {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/IM", image])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
+    cleanup_result
 }
 
 /// 异步清理资源。`sys_proxy_enabled` / `tun_enabled` 由调用方在清理前捕获，
@@ -136,10 +138,9 @@ pub async fn clean_async(sys_proxy_enabled: bool, tun_enabled: bool) -> bool {
             let disable_tun = serde_json::json!({ "tun": { "enable": false } });
 
             logging!(info, Type::System, "send disable tun request to mihomo");
-            match timeout(
-                Duration::from_millis(1000),
-                handle::Handle::mihomo().await.patch_base_config(&disable_tun),
-            )
+            match timeout(Duration::from_millis(1000), async {
+                handle::Handle::mihomo().await.patch_base_config(&disable_tun).await
+            })
             .await
             {
                 Ok(Ok(_)) => {
@@ -165,7 +166,11 @@ pub async fn clean_async(sys_proxy_enabled: bool, tun_enabled: bool) -> bool {
 
         logging!(info, Type::System, "stop core");
         match timeout(stop_timeout, CoreManager::global().stop_core()).await {
-            Ok(_) => {
+            Ok(Err(error)) => {
+                logging!(warn, Type::Window, "停止内核失败: {error}");
+                false
+            }
+            Ok(Ok(())) => {
                 logging!(info, Type::Window, "core已停止");
                 true
             }

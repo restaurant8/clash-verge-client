@@ -355,8 +355,10 @@ export async function openLogsDir() {
 export const openWebUrl = async (url: string) => {
   try {
     await invoke('open_web_url', { url })
+    return true
   } catch (err: any) {
     showNotice.error(err)
+    return false
   }
 }
 

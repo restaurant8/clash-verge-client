@@ -246,11 +246,11 @@ const loadSubscriptionProfile = async (
   snapshot: XboardAccountSnapshot,
 ) => {
   if (!snapshot.session.subscribeToken) {
-    throw new Error('当前账号没有订阅 token')
+    throw new Error('未能获取订阅信息，请刷新账户')
   }
 
   if (!snapshot.servers.length) {
-    throw new Error('当前账号没有可用节点，请先购买套餐或联系客服')
+    throw new Error('暂时没有可用线路，请刷新账户或检查套餐')
   }
 
   const uid = await ensureXboardSubscriptionProfile(
@@ -471,20 +471,24 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
   }, [logout, notifyAuthExpired])
 
   const refreshAccount = useCallback(async () => {
-    if (!session) return
+    if (!session || logoutInProgressRef.current) return
+    const operationId = authOperationRef.current
     setRefreshing(true)
     setLastError(undefined)
     try {
       const snapshot = await loadAccountSnapshot(client, session)
+      if (authOperationRef.current !== operationId) return
       applySnapshot(snapshot)
+      if (!snapshot.servers.length) return
       await syncSubscriptionProfile(snapshot, { noticeErrors: true })
     } catch (error) {
-      if (handleAuthExpired(error)) return
+      if (authOperationRef.current !== operationId || handleAuthExpired(error))
+        return
       const message = error instanceof Error ? error.message : String(error)
       setLastError(message)
       showNotice.error(`账号刷新失败：${message}`)
     } finally {
-      setRefreshing(false)
+      if (authOperationRef.current === operationId) setRefreshing(false)
     }
   }, [
     applySnapshot,
@@ -660,7 +664,7 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
           } else if (!hasCachedSubscription) {
             setSubscriptionInitialization({
               status: 'error',
-              message: '订阅初始化失败，请检查网络后重试。',
+              message: '请检查网络连接后重试。',
             })
           }
         } catch (error) {
@@ -703,7 +707,7 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
       if (!uid) {
         setSubscriptionInitialization({
           status: 'error',
-          message: '订阅初始化失败，请检查网络后重试。',
+          message: '请检查网络连接后重试。',
         })
         return
       }
@@ -794,37 +798,51 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
       throw new Error('请先登录')
     }
 
-    setConnection({ status: 'connecting', message: '正在校验订阅与节点' })
+    const operationId = authOperationRef.current
+    const checkSession = () => {
+      if (
+        logoutInProgressRef.current ||
+        operationId !== authOperationRef.current
+      ) {
+        throw new Error('登录状态已变化')
+      }
+    }
+    checkSession()
+    setConnection({ status: 'connecting', message: '正在检查线路' })
     setRefreshing(true)
     try {
       const snapshot = await loadAccountSnapshot(client, session)
+      checkSession()
       applySnapshot(snapshot)
 
       if (!snapshot.session.subscribeToken) {
-        throw new Error('当前账号没有订阅 token')
+        throw new Error('未能获取订阅信息，请刷新账户')
       }
       if (!snapshot.servers.length) {
-        throw new Error('当前账号没有可用节点，请先购买套餐或联系客服')
+        throw new Error('暂时没有可用线路，请刷新账户或检查套餐')
       }
 
       await loadSubscriptionProfile(client, remote.remoteConfig, snapshot)
+      checkSession()
       await restartCoreForXboard()
+      checkSession()
+      setLastError(undefined)
 
       setConnection({
         status: 'connected',
         message: '已通过权益校验并加载订阅',
         connectedAt: Date.now(),
       })
-      showNotice.success('连接已启动')
     } catch (error) {
-      if (handleAuthExpired(error)) throw error
+      if (operationId !== authOperationRef.current || handleAuthExpired(error))
+        throw error
       const message = error instanceof Error ? error.message : String(error)
       setConnection({ status: 'error', message })
       setLastError(message)
       showNotice.error(message)
       throw error
     } finally {
-      setRefreshing(false)
+      if (operationId === authOperationRef.current) setRefreshing(false)
     }
   }, [applySnapshot, client, handleAuthExpired, remote.remoteConfig, session])
 
@@ -1066,17 +1084,17 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
               <>
                 <CircularProgress size={34} />
                 <Typography variant="h6" sx={{ fontWeight: 800 }}>
-                  首次启动初始化中
+                  正在为你准备线路
                 </Typography>
               </>
             ) : (
               <>
                 <Typography variant="h6" sx={{ fontWeight: 800 }}>
-                  首次启动初始化未完成
+                  暂时无法加载线路
                 </Typography>
                 <Alert severity="error" sx={{ width: '100%' }}>
                   {subscriptionInitialization.message ||
-                    '订阅初始化失败，请检查网络后重试。'}
+                    '请检查网络连接后重试。'}
                 </Alert>
                 <Stack direction="row" spacing={1.5}>
                   <Button

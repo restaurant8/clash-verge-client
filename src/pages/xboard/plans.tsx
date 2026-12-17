@@ -1,24 +1,31 @@
 import {
   CheckCircleRounded,
+  ExpandMoreRounded,
   LocalOfferRounded,
-  OpenInNewRounded,
   PaymentRounded,
-  RefreshRounded,
 } from '@mui/icons-material'
 import {
   Alert,
+  alpha,
+  Box,
   Button,
-  Chip,
   CircularProgress,
-  Grid,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  Divider,
+  FormControlLabel,
   InputAdornment,
   MenuItem,
+  Radio,
+  RadioGroup,
   Stack,
   TextField,
   Typography,
 } from '@mui/material'
 import { useLockFn } from 'ahooks'
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { XboardPage } from '@/components/xboard/xboard-page'
 import {
@@ -27,33 +34,14 @@ import {
   XboardPanel,
 } from '@/components/xboard/xboard-primitives'
 import { useXboard } from '@/providers/xboard-context'
-import { openWebUrl } from '@/services/cmds'
-import { orderStatusText } from '@/services/xboard/format'
-import {
-  findPaymentById,
-  getCheckoutMessage,
-  getCheckoutUrl,
-  getDefaultPaymentId,
-  getPaymentId,
-  getPaymentLabel,
-  getTradeNo,
-  getUsablePayments,
-  isCheckoutCompleted,
-} from '@/services/xboard/order'
+import { formatCurrency as formatMoney } from '@/services/xboard/format'
+import { getTradeNo } from '@/services/xboard/order'
 import type { XboardRecord } from '@/services/xboard/types'
 
-import { getId, sleep } from './utils'
-
-const PERIODS = [
-  ['month_price', '月付'],
-  ['quarter_price', '季付'],
-  ['half_year_price', '半年'],
-  ['year_price', '年付'],
-  ['two_year_price', '两年'],
-  ['three_year_price', '三年'],
-  ['onetime_price', '一次性'],
-  ['reset_price', '重置流量'],
-] as const
+import { PaymentChoice, RefreshButton } from './commerce'
+import { useOrderCheckout } from './use-order-checkout'
+import { PERIODS, periodLabel, usePaymentChoice } from './use-payment-choice'
+import { getId } from './utils'
 
 type CouponTarget = {
   planId: string | number
@@ -73,22 +61,22 @@ const availablePeriods = (plan: any) =>
   PERIODS.filter(([key]) => Number(plan[key] ?? 0) > 0)
 
 const PERIOD_ALIASES: Record<string, (typeof PERIODS)[number][0]> = {
-  '月': 'month_price',
-  '月付': 'month_price',
-  '季': 'quarter_price',
-  '季付': 'quarter_price',
-  '半年': 'half_year_price',
-  '半年付': 'half_year_price',
-  '年': 'year_price',
-  '年付': 'year_price',
+  月: 'month_price',
+  月付: 'month_price',
+  季: 'quarter_price',
+  季付: 'quarter_price',
+  半年: 'half_year_price',
+  半年付: 'half_year_price',
+  年: 'year_price',
+  年付: 'year_price',
   '2年': 'two_year_price',
-  '两年': 'two_year_price',
+  两年: 'two_year_price',
   '3年': 'three_year_price',
-  '三年': 'three_year_price',
-  '一次': 'onetime_price',
-  '一次性': 'onetime_price',
-  '流量包': 'reset_price',
-  '重置': 'reset_price',
+  三年: 'three_year_price',
+  一次: 'onetime_price',
+  一次性: 'onetime_price',
+  流量包: 'reset_price',
+  重置: 'reset_price',
 }
 
 const parseDefaultPeriods = (raw: unknown): Record<string, string> => {
@@ -117,13 +105,6 @@ const numberValue = (value: unknown) => {
   const number = Number(value ?? 0)
   return Number.isFinite(number) ? number : 0
 }
-
-const formatMoney = (value: unknown, currency = 'CNY') =>
-  new Intl.NumberFormat('zh-CN', {
-    style: 'currency',
-    currency,
-    maximumFractionDigits: 2,
-  }).format(numberValue(value) / 100)
 
 const hasValue = (value: unknown) =>
   value !== undefined && value !== null && value !== ''
@@ -154,12 +135,25 @@ const isSubscriptionActive = (subscribeInfo: XboardRecord | undefined) => {
   return timestamp === 0 || timestamp > Math.floor(Date.now() / 1000)
 }
 
-const formatPlanMonthlyTraffic = (value: unknown) => {
-  const amount = numberValue(value)
-  return `每月流量：${new Intl.NumberFormat('zh-CN', {
-    maximumFractionDigits: 2,
-  }).format(amount)} GB`
+const describePlan = (plan: XboardRecord) => {
+  const details = []
+  const traffic = numberValue(plan.transfer_enable)
+  if (traffic > 0) details.push(traffic.toLocaleString('zh-CN') + ' GB 流量')
+  if (numberValue(plan.device_limit) > 0)
+    details.push(plan.device_limit + ' 台设备')
+  if (numberValue(plan.speed_limit) > 0)
+    details.push(plan.speed_limit + ' Mbps')
+  return details.join(' · ')
 }
+
+const planDescription = (plan: XboardRecord) =>
+  String(plan.content || '')
+    .replace(/<br\s*\/?>|<\/(?:p|div|li)>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
 
 const getCouponPayload = (value: unknown) => {
   const result = asRecord(value)
@@ -241,14 +235,15 @@ const PlansPage = () => {
     subscribeInfo,
     appConfig,
     remote,
-    refreshAccount,
     resourceCache,
     loadPlans,
     loadOrders,
   } = useXboard()
   const [periodByPlan, setPeriodByPlan] = useState<Record<string, string>>({})
   const [coupon, setCoupon] = useState('')
-  const [selectedPayment, setSelectedPayment] = useState('')
+  const [chosenKey, setChosenKey] = useState('')
+  const [couponOpen, setCouponOpen] = useState(false)
+  const [detail, setDetail] = useState<XboardRecord | null>(null)
   const [busyPlan, setBusyPlan] = useState<string | null>(null)
   const [message, setMessage] = useState('')
   const [messageType, setMessageType] = useState<'success' | 'error' | 'info'>(
@@ -266,7 +261,10 @@ const PlansPage = () => {
   >({})
 
   useEffect(() => {
-    void loadPlans()
+    void loadPlans().catch(() => {
+      setMessageType('error')
+      setMessage('套餐加载失败，请刷新重试。')
+    })
   }, [loadPlans])
 
   const plans = useMemo(() => resourceCache.plans ?? [], [resourceCache.plans])
@@ -274,25 +272,21 @@ const PlansPage = () => {
     () => parseDefaultPeriods(remote.remoteConfig.plan_default_periods),
     [remote.remoteConfig.plan_default_periods],
   )
-  const selectedPeriod = (plan: any, key: string) => {
-    const periods = availablePeriods(plan)
-    const preferred = defaultPeriods[key]
-    return (
-      periodByPlan[key] ||
-      periods.find(([period]) => period === preferred)?.[0] ||
-      periods[0]?.[0] ||
-      ''
-    )
-  }
-  const payments = useMemo(
-    () => getUsablePayments(resourceCache.payments ?? []),
-    [resourceCache.payments],
+  const selectedPeriod = useCallback(
+    (plan: any, key: string) => {
+      const periods = availablePeriods(plan)
+      const preferred = defaultPeriods[key]
+      return (
+        periods.find(([period]) => period === periodByPlan[key])?.[0] ||
+        periods.find(([period]) => period === preferred)?.[0] ||
+        periods[0]?.[0] ||
+        ''
+      )
+    },
+    [defaultPeriods, periodByPlan],
   )
-  const defaultPayment = useMemo(
-    () => getDefaultPaymentId(payments),
-    [payments],
-  )
-  const selectedPaymentValue = selectedPayment || defaultPayment
+  const payment = usePaymentChoice(resourceCache.payments)
+  const selectedPaymentValue = payment.value
   const accountBalance = numberValue(userInfo?.balance)
   const currency = String(
     appConfig?.payment_config?.currency ??
@@ -338,7 +332,7 @@ const PlansPage = () => {
       }
     }
     return targets
-  }, [defaultPeriods, periodByPlan, plans])
+  }, [selectedPeriod, plans])
 
   const verifyCoupon = async (
     target: CouponTarget | null,
@@ -467,65 +461,40 @@ const PlansPage = () => {
       const appliedPreviews = Object.values(previews)
       if (!appliedPreviews.length) {
         setCouponMessageType('error')
-        setCouponMessage('优惠码不适用于当前可购买套餐')
+        setCouponMessage('没有可用的优惠，请检查优惠码或购买时长。')
         return
       }
 
       setCouponMessageType('success')
       setCouponMessage(
-        `已应用优惠：${describeCoupon(appliedPreviews[0].coupon)}，适用于 ${
-          appliedPreviews.length
-        } 个套餐周期${
-          failures.length ? `，${failures.length} 个套餐不可用` : ''
-        }`,
+        failures.length
+          ? `有 ${appliedPreviews.length} 个套餐支持该优惠码。`
+          : '所选时长可使用该优惠码。',
       )
     } finally {
       setCheckingCoupon(false)
     }
   })
 
-  const pollOrder = async (tradeNo: string) => {
-    if (!session) return
-    for (let index = 0; index < 30; index += 1) {
-      const result = await client.checkOrder(session.authData, tradeNo)
-      const status = result?.status ?? result
-      setMessage(`订单 ${tradeNo}：${orderStatusText(status)}`)
-      if (String(status) === '3') {
-        await Promise.all([refreshAccount(), loadOrders(true)])
-        setMessageType('success')
-        setMessage('支付已确认，权益已刷新')
-        return
-      }
-      await sleep(3000)
-    }
-    setMessageType('info')
-    setMessage('支付状态暂未确认，可稍后刷新订单或在订单页继续支付')
-  }
-
-  const startOrderPolling = (tradeNo: string) => {
-    void pollOrder(tradeNo).catch((error) => {
-      setMessageType('error')
-      setMessage(error instanceof Error ? error.message : '订单状态确认失败')
-    })
-  }
+  const checkoutFlow = useOrderCheckout(setMessage, setMessageType)
 
   const checkout = useLockFn(async (plan: any) => {
     if (!session) return
     const planId = getId(plan)
     const planKey = String(planId)
-    const periods = availablePeriods(plan)
     const period = selectedPeriod(plan, planKey)
     if (!period) throw new Error('该套餐没有可购买周期')
     const planChangeOrder = isPlanChangeOrder(planId, period)
     let couponForOrder: XboardRecord | undefined
     const planCurrency = String(plan.currency ?? currency)
 
+    const submit = checkoutFlow.begin()
     setBusyPlan(planKey)
     setMessageType('info')
     setMessage('')
     try {
       if (planChangeOrder && !planChangeEnabled) {
-        throw new Error('后台当前关闭更换订阅，请联系客服处理')
+        throw new Error('当前仅支持续费原套餐，暂时无法更换套餐。')
       }
 
       if (coupon.trim()) {
@@ -541,13 +510,13 @@ const PlansPage = () => {
         couponForOrder = verifiedCoupon?.coupon
         setMessage(
           planChangeOrder && surplusEnabled
-            ? '优惠码校验通过，正在按后台折抵规则创建订单'
+            ? '优惠码校验通过，正在计算原套餐抵扣金额'
             : '优惠码校验通过，正在创建订单',
         )
       } else {
         setMessage(
           planChangeOrder && surplusEnabled
-            ? '正在按后台折抵规则创建订单'
+            ? '正在计算原套餐抵扣金额'
             : '正在创建订单',
         )
       }
@@ -566,7 +535,9 @@ const PlansPage = () => {
         estimatedPayable > 0 &&
         !(planChangeOrder && surplusEnabled)
       ) {
-        throw new Error('当前没有可用支付方式，账户余额不足以覆盖该订单')
+        throw new Error(
+          '余额不足，暂时没有可用的支付方式。请稍后刷新或联系客服。',
+        )
       }
 
       const order = await client.saveOrder(session.authData, {
@@ -576,7 +547,7 @@ const PlansPage = () => {
       })
       const tradeNo = getTradeNo(order)
       if (!tradeNo) throw new Error('订单创建失败，请稍后重试')
-      void loadOrders(true)
+      void loadOrders(true).catch(() => {})
       const orderDetail = asRecord(
         await client.orderDetail(session.authData, tradeNo).catch(() => ({})),
       )
@@ -599,41 +570,10 @@ const PlansPage = () => {
       }
 
       setMessage(
-        planChangeOrder && surplusEnabled
-          ? `订单已创建：${tradeNo}${
-              settlement ? `，${settlement}` : ''
-            }，已由后台计算折抵，正在确认支付`
-          : `订单已创建：${tradeNo}${
-              settlement ? `，${settlement}` : ''
-            }，正在确认支付`,
+        `订单已创建：${tradeNo}${settlement ? `，${settlement}` : ''}，正在确认支付`,
       )
 
-      const checkoutResult = await client.checkoutOrder(session.authData, {
-        trade_no: tradeNo,
-        ...(selectedPaymentValue ? { method: selectedPaymentValue } : {}),
-      })
-
-      if (isCheckoutCompleted(checkoutResult)) {
-        await Promise.all([refreshAccount(), loadOrders(true)])
-        setMessageType('success')
-        setMessage('订单已完成，权益已刷新')
-        return
-      }
-
-      const checkoutUrl = getCheckoutUrl(checkoutResult)
-      if (checkoutUrl) {
-        await openWebUrl(checkoutUrl)
-        setMessage('已打开支付页，支付完成后会自动尝试确认订单')
-      } else {
-        setMessage(
-          getCheckoutMessage(checkoutResult) ||
-            (needsPayment
-              ? '支付请求已提交，请在订单页继续确认状态'
-              : '订单确认已提交，请稍后刷新订单状态'),
-        )
-      }
-
-      startOrderPolling(tradeNo)
+      await submit(tradeNo, selectedPaymentValue)
     } catch (error) {
       setMessageType('error')
       setMessage(
@@ -648,314 +588,503 @@ const PlansPage = () => {
     setRefreshingPlans(true)
     try {
       await loadPlans(true)
+      setMessage('')
+      setCheckedCoupons({})
+      if (coupon.trim()) {
+        setCouponMessageType('info')
+        setCouponMessage('套餐已刷新，请重新检查优惠码')
+      }
+    } catch {
+      setMessageType('error')
+      setMessage('暂时无法刷新套餐，请稍后重试。')
     } finally {
       setRefreshingPlans(false)
     }
   })
 
-  const refreshPlanDetail = useLockFn(
-    async (planId: string | number | undefined, key: string) => {
-      if (!session) return
-      setDetailPlan(key)
+  const showPlanDetail = useLockFn(async (plan: XboardRecord) => {
+    if (!session) return
+    const id = getId(plan)
+    setDetailPlan(String(id))
+    try {
+      const response = await client.plans(session.authData, id)
+      const fresh = Array.isArray(response)
+        ? response.find((item) => item && String(getId(item)) === String(id))
+        : response
+      setDetail({ ...plan, ...asRecord(fresh) })
+    } catch {
+      setDetail(plan)
       setMessageType('info')
-      setMessage('正在重新拉取套餐详情')
-      try {
-        await client.plans(session.authData, planId)
-        setMessageType('success')
-        setMessage('套餐详情已刷新')
-      } catch (error) {
-        setMessageType('error')
-        setMessage(error instanceof Error ? error.message : '套餐详情刷新失败')
-      } finally {
-        setDetailPlan(null)
-      }
-    },
-  )
-
-  const paymentLabel = useMemo(() => {
-    if (!payments.length) return '暂无可用支付方式'
-    return getPaymentLabel(findPaymentById(payments, selectedPaymentValue))
-  }, [payments, selectedPaymentValue])
+      setMessage('暂时无法更新套餐详情，展示的是上次加载的内容。')
+    } finally {
+      setDetailPlan(null)
+    }
+  })
 
   if (!session) {
     return (
       <XboardPage title="套餐">
         <XboardEmpty
           title="请先登录"
-          description="登录后才能读取用户套餐和创建订单。"
+          description="登录后即可查看和购买套餐。"
         />
       </XboardPage>
     )
   }
 
+  const options = plans.map((plan, index) => {
+    const planId = getId(plan)
+    const key = String(planId ?? index)
+    const periods = availablePeriods(plan)
+    const period = selectedPeriod(plan, key)
+    const current = activeSubscription && key === String(currentPlanId)
+    const changing = isPlanChangeOrder(planId, period)
+    const blocked = changing && !planChangeEnabled
+    return {
+      plan,
+      key,
+      period,
+      periods,
+      current,
+      changing,
+      blocked,
+      name: String(plan.name ?? `套餐 ${index + 1}`),
+      currency: String(plan.currency ?? currency),
+      price: numberValue(plan[period]),
+      canOrder: hasValue(planId) && Boolean(period) && !blocked,
+    }
+  })
+  const selected =
+    options.find((option) => option.key === chosenKey) ??
+    options.find((option) => option.current && option.canOrder) ??
+    options.find((option) => option.canOrder) ??
+    options[0]
+  const preview =
+    selected && checkedCoupons[couponPreviewKey(selected.key, selected.period)]
+  const appliedCoupon =
+    preview?.code === coupon.trim() ? preview.coupon : undefined
+  const discounted = getDiscountedPrice(selected?.price, appliedCoupon)
+  const discount = numberValue(selected?.price) - discounted
+  const balanceDeduction = getEstimatedBalanceDeduction(
+    discounted,
+    accountBalance,
+  )
+  const estimated = Math.max(0, discounted - balanceDeduction)
+  const money = (value: number) => formatMoney(value, selected?.currency)
+  const busy = busyPlan !== null || checkingCoupon || refreshingPlans
+
   return (
     <XboardPage
-      title="套餐"
+      title="选择套餐"
+      subtitle="选好套餐和时长，确认金额后再付款。"
       action={
-        <Button
-          variant="outlined"
-          startIcon={
-            refreshingPlans ? (
-              <CircularProgress color="inherit" size={16} />
-            ) : (
-              <RefreshRounded />
-            )
-          }
-          disabled={refreshingPlans}
+        <RefreshButton
+          label="刷新套餐"
+          busy={refreshingPlans}
+          disabled={busy}
           onClick={() => void refreshPlans()}
-        >
-          刷新套餐
-        </Button>
+        />
       }
     >
       <Stack spacing={2}>
         {message && <Alert severity={messageType}>{message}</Alert>}
-        {activeSubscription && !planChangeEnabled && (
-          <Alert severity="warning">
-            后台当前关闭更换订阅。续费当前套餐不受影响，切换到其他套餐会被拦截。
-          </Alert>
-        )}
-        {activeSubscription && planChangeEnabled && surplusEnabled && (
-          <Alert severity="info">
-            更换订阅时，后台会按折抵规则自动计算原订阅剩余价值。
-          </Alert>
-        )}
-
-        <XboardPanel title="下单设置">
-          <Grid container spacing={1.5}>
-            <Grid size={{ xs: 12, sm: 6 }}>
-              <TextField
-                label="优惠券"
-                placeholder="可选"
-                value={coupon}
-                onChange={(event) => {
-                  setCoupon(event.target.value)
-                  setCheckedCoupons({})
-                  if (event.target.value.trim()) {
-                    setCouponMessageType('info')
-                    setCouponMessage('下单时会先校验优惠码')
-                  } else {
-                    setCouponMessage('')
-                  }
-                }}
-                fullWidth
-                helperText={couponMessage || ' '}
-                color={couponMessageType === 'success' ? 'success' : undefined}
-                error={couponMessageType === 'error'}
-                slotProps={{
-                  input: {
-                    startAdornment: (
-                      <InputAdornment position="start">
-                        <LocalOfferRounded />
-                      </InputAdornment>
-                    ),
-                    endAdornment: (
-                      <InputAdornment position="end">
-                        <Button
-                          size="small"
-                          variant="text"
-                          disabled={
-                            !coupon.trim() || !couponTargets.length || checkingCoupon
-                          }
-                          startIcon={
-                            checkingCoupon ? (
-                              <CircularProgress color="inherit" size={14} />
-                            ) : undefined
-                          }
-                          onClick={() => void checkCoupon()}
-                        >
-                          检查
-                        </Button>
-                      </InputAdornment>
-                    ),
-                  },
-                }}
-              />
-            </Grid>
-            <Grid size={{ xs: 12, sm: 6 }}>
-              <TextField
-                select
-                label="支付方式"
-                value={selectedPaymentValue}
-                onChange={(event) => setSelectedPayment(event.target.value)}
-                fullWidth
-                helperText={`当前：${paymentLabel}`}
-              >
-                {payments.length ? (
-                  payments.map((payment) => {
-                    const id = getPaymentId(payment)
-                    return (
-                      <MenuItem key={id} value={id}>
-                        {getPaymentLabel(payment)}
-                      </MenuItem>
-                    )
-                  })
-                ) : (
-                  <MenuItem value="">暂无可用支付方式</MenuItem>
-                )}
-              </TextField>
-            </Grid>
-            <Grid size={{ xs: 12 }}>
-              <Alert severity="info" sx={{ alignItems: 'center' }}>
-                {accountBalance > 0
-                  ? `下单时后台会自动使用账户余额抵扣，当前可用 ${formatMoney(
-                      accountBalance,
-                      currency,
-                    )}，最终应付以订单详情为准。`
-                  : '下单时如账户存在余额，后台会自动抵扣；最终应付以订单详情为准。'}
-              </Alert>
-            </Grid>
-          </Grid>
-        </XboardPanel>
-
-        {plans.length ? (
-          <Grid container spacing={2}>
-            {plans.map((plan, index) => {
-              const planId = getId(plan) ?? index
-              const key = String(planId)
-              const periods = availablePeriods(plan)
-              const period = selectedPeriod(plan, key)
-              const price = plan[period]
-              const couponPreview = period
-                ? checkedCoupons[couponPreviewKey(planId, period)]
-                : undefined
-              const appliedCoupon =
-                couponPreview?.code === coupon.trim()
-                  ? couponPreview.coupon
-                  : undefined
-              const discountedPrice = getDiscountedPrice(price, appliedCoupon)
-              const discountAmount = numberValue(price) - discountedPrice
-              const balanceDeduction = getEstimatedBalanceDeduction(
-                discountedPrice,
-                accountBalance,
-              )
-              const estimatedPayable = Math.max(
-                0,
-                discountedPrice - balanceDeduction,
-              )
-              const planChangeOrder = isPlanChangeOrder(planId, period)
-              const purchaseDisabled = planChangeOrder && !planChangeEnabled
-              const planCurrency = String(plan.currency ?? currency)
-
-              return (
-                <Grid size={{ xs: 12, md: 6, xl: 4 }} key={key}>
-                  <XboardPanel
-                    title={plan.name ?? `套餐 ${index + 1}`}
-                    action={
-                      <Stack direction="row" spacing={0.75}>
-                        {index === 0 && (
-                          <Chip size="small" color="error" label="热销" />
-                        )}
-                        <Chip
-                          icon={<CheckCircleRounded />}
-                          size="small"
-                          color={purchaseDisabled ? 'warning' : 'success'}
-                          label={purchaseDisabled ? '禁止更换' : '当前价格'}
-                        />
-                      </Stack>
+        {!selected && !resourceCache.plans && !message ? (
+          <CircularProgress
+            size={24}
+            aria-label="正在加载套餐"
+            sx={{ alignSelf: 'center', mt: 4 }}
+          />
+        ) : !selected ? (
+          <XboardEmpty
+            title="暂无可购买的套餐"
+            description="请稍后刷新，或联系客服了解详情。"
+          />
+        ) : (
+          <Box
+            sx={{
+              display: 'grid',
+              gap: 2,
+              alignItems: 'start',
+              gridTemplateColumns: {
+                xs: 'minmax(0, 1fr)',
+                sm: 'minmax(0, 1fr) minmax(288px, 0.96fr)',
+              },
+            }}
+          >
+            <RadioGroup
+              aria-label="选择套餐"
+              value={selected.key}
+              onChange={(_, key) => setChosenKey(key)}
+              sx={{ gap: 1.5 }}
+            >
+              {options.map((option) => {
+                const active = selected.key === option.key
+                return (
+                  <FormControlLabel
+                    key={option.key}
+                    value={option.key}
+                    disabled={busy || detailPlan !== null}
+                    control={
+                      <Radio
+                        size="small"
+                        checkedIcon={<CheckCircleRounded />}
+                        sx={{ p: 0 }}
+                      />
                     }
-                  >
-                    <Stack spacing={1.5}>
-                      <Typography variant="body2" color="text.secondary">
-                        {formatPlanMonthlyTraffic(plan.transfer_enable)}
-                      </Typography>
-                      <Typography
-                        variant="h4"
-                        sx={{ fontWeight: 900, color: 'primary.main' }}
-                      >
-                        {period
-                          ? formatMoney(estimatedPayable, planCurrency)
-                          : '-'}
-                      </Typography>
-                      {balanceDeduction > 0 && (
-                        <Typography variant="caption" color="text.secondary">
-                          预计余额抵扣 {formatMoney(balanceDeduction, planCurrency)}
-                        </Typography>
-                      )}
-                      {appliedCoupon && discountAmount > 0 && (
-                        <Typography variant="caption" color="text.secondary">
-                          原价{' '}
+                    disableTypography
+                    sx={(theme) => ({
+                      alignItems: 'flex-start',
+                      gap: 1.25,
+                      p: 2,
+                      m: 0,
+                      minWidth: 0,
+                      borderRadius: '16px',
+                      border: '1px solid',
+                      borderColor: active
+                        ? 'primary.main'
+                        : 'var(--panel-border-color)',
+                      bgcolor: active
+                        ? alpha(theme.palette.primary.main, 0.07)
+                        : 'var(--surface-color)',
+                      '&:hover': { borderColor: 'primary.main' },
+                      '&:focus-within': {
+                        outline: '2px solid',
+                        outlineColor: 'primary.light',
+                        outlineOffset: 2,
+                      },
+                    })}
+                    label={
+                      <Box component="span" sx={{ minWidth: 0, flex: 1 }}>
+                        <Stack
+                          component="span"
+                          direction="row"
+                          spacing={1}
+                          useFlexGap
+                          sx={{ alignItems: 'center', flexWrap: 'wrap' }}
+                        >
                           <Typography
                             component="span"
-                            variant="caption"
-                            sx={{ textDecoration: 'line-through' }}
+                            sx={{
+                              fontWeight: 750,
+                              lineHeight: 1.35,
+                              overflowWrap: 'anywhere',
+                            }}
                           >
-                            {formatMoney(price, planCurrency)}
+                            {option.name}
                           </Typography>
-                          {' · 已优惠 '}
-                          {formatMoney(discountAmount, planCurrency)}
+                          {option.current && (
+                            <Typography
+                              component="span"
+                              variant="caption"
+                              color="primary"
+                              sx={{ fontWeight: 700 }}
+                            >
+                              使用中
+                            </Typography>
+                          )}
+                        </Stack>
+                        <Typography
+                          component="span"
+                          variant="body2"
+                          color="text.secondary"
+                          sx={{ display: 'block', my: 0.75, fontSize: 13 }}
+                        >
+                          {describePlan(option.plan)}
                         </Typography>
-                      )}
-                      {planChangeOrder && surplusEnabled && (
-                        <Typography variant="caption" color="text.secondary">
-                          创建订单后会再按后台规则计算套餐折抵
-                        </Typography>
-                      )}
-                      <TextField
-                        select
-                        size="small"
-                        label="周期"
-                        value={period}
-                        onChange={(event) => {
-                          setCheckedCoupons({})
-                          if (coupon.trim()) {
-                            setCouponMessageType('info')
-                            setCouponMessage('周期已变化，请重新检查优惠码')
-                          }
-                          setPeriodByPlan((prev) => ({
-                            ...prev,
-                            [key]: event.target.value,
-                          }))
-                        }}
-                      >
-                        {periods.map(([periodKey, label]) => (
-                          <MenuItem key={periodKey} value={periodKey}>
-                            {label} ·{' '}
-                            {formatMoney(plan[periodKey], planCurrency)}
-                          </MenuItem>
-                        ))}
-                      </TextField>
-                      <XboardActionButton
-                        startIcon={
-                          busyPlan === key ? (
-                            <CircularProgress color="inherit" size={16} />
-                          ) : (
-                            <PaymentRounded />
-                          )
-                        }
-                        disabled={!period || busyPlan === key || purchaseDisabled}
-                        onClick={() => void checkout(plan)}
-                      >
-                        {purchaseDisabled
-                          ? '后台关闭更换'
-                          : busyPlan === key
-                            ? '处理中...'
-                            : '下单并支付'}
-                      </XboardActionButton>
+                        {option.canOrder ? (
+                          <Typography
+                            component="span"
+                            sx={{
+                              fontSize: 20,
+                              fontWeight: 750,
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            {formatMoney(option.price, option.currency)}
+                            <Typography
+                              component="span"
+                              variant="caption"
+                              color="text.secondary"
+                              sx={{ ml: 1 }}
+                            >
+                              {periodLabel(option.period)}
+                            </Typography>
+                          </Typography>
+                        ) : (
+                          <Typography
+                            component="span"
+                            variant="body2"
+                            color="text.secondary"
+                          >
+                            {option.blocked ? '暂不支持更换' : '暂不可购买'}
+                          </Typography>
+                        )}
+                      </Box>
+                    }
+                  />
+                )
+              })}
+            </RadioGroup>
+
+            <XboardPanel
+              title={
+                <Box component="span" sx={{ overflowWrap: 'anywhere' }}>
+                  {selected.name}
+                </Box>
+              }
+              action={
+                <Button
+                  size="small"
+                  disabled={busy || detailPlan !== null}
+                  sx={{ flexShrink: 0 }}
+                  onClick={() => void showPlanDetail(selected.plan)}
+                >
+                  {detailPlan ? '加载中…' : '套餐详情'}
+                </Button>
+              }
+              sx={{
+                position: { sm: 'sticky' },
+                top: 0,
+                minWidth: 0,
+                maxHeight: { sm: 'calc(100vh - 60px)' },
+                overflowY: 'auto',
+                boxSizing: 'border-box',
+              }}
+            >
+              <Stack spacing={1.75}>
+                {selected.period && (
+                  <TextField
+                    select
+                    size="small"
+                    label="购买时长"
+                    value={selected.period}
+                    disabled={busy}
+                    onChange={(event) => {
+                      setCheckedCoupons({})
+                      if (coupon.trim()) {
+                        setCouponMessageType('info')
+                        setCouponMessage('购买时长已变化，请重新检查优惠码')
+                      }
+                      setPeriodByPlan((prev) => ({
+                        ...prev,
+                        [selected.key]: event.target.value,
+                      }))
+                    }}
+                  >
+                    {selected.periods.map(([key, label]) => (
+                      <MenuItem key={key} value={key}>
+                        {label} · {money(selected.plan[key])}
+                      </MenuItem>
+                    ))}
+                  </TextField>
+                )}
+                {selected.blocked ? (
+                  <Alert severity="info">
+                    当前仅支持续费原套餐，暂时无法更换。
+                  </Alert>
+                ) : !selected.canOrder ? (
+                  <Alert severity="info">
+                    暂时无法购买此套餐，请选择其他套餐。
+                  </Alert>
+                ) : (
+                  <>
+                    {estimated > 0 && (
+                      <PaymentChoice choice={payment} disabled={busy} />
+                    )}
+                    <Stack spacing={1}>
                       <Button
                         size="small"
-                        startIcon={
-                          detailPlan === key ? (
-                            <CircularProgress color="inherit" size={16} />
-                          ) : (
-                            <OpenInNewRounded />
-                          )
+                        variant="text"
+                        startIcon={<LocalOfferRounded />}
+                        endIcon={
+                          <ExpandMoreRounded
+                            sx={{
+                              transform: couponOpen ? 'rotate(180deg)' : 'none',
+                            }}
+                          />
                         }
-                        disabled={detailPlan === key}
-                        onClick={() => void refreshPlanDetail(planId, key)}
+                        aria-expanded={couponOpen}
+                        sx={{ alignSelf: 'flex-start', px: 0.5 }}
+                        onClick={() => setCouponOpen(!couponOpen)}
                       >
-                        重新拉取详情
+                        {appliedCoupon
+                          ? '已使用优惠码'
+                          : coupon.trim()
+                            ? '查看优惠码'
+                            : '使用优惠码'}
                       </Button>
+                      {couponOpen && (
+                        <TextField
+                          size="small"
+                          fullWidth
+                          label="优惠码"
+                          disabled={busy}
+                          value={coupon}
+                          onChange={(event) => {
+                            setCoupon(event.target.value)
+                            setCheckedCoupons({})
+                            setCouponMessage('')
+                          }}
+                          helperText={
+                            appliedCoupon
+                              ? describeCoupon(appliedCoupon, selected.currency)
+                              : couponMessage || undefined
+                          }
+                          color={
+                            couponMessageType === 'success'
+                              ? 'success'
+                              : undefined
+                          }
+                          error={
+                            Boolean(couponMessage) &&
+                            couponMessageType === 'error'
+                          }
+                          slotProps={{
+                            input: {
+                              endAdornment: (
+                                <InputAdornment position="end">
+                                  <Button
+                                    size="small"
+                                    disabled={
+                                      !coupon.trim() ||
+                                      !couponTargets.length ||
+                                      busy
+                                    }
+                                    onClick={() => void checkCoupon()}
+                                  >
+                                    {checkingCoupon ? '检查中…' : '检查'}
+                                  </Button>
+                                </InputAdornment>
+                              ),
+                            },
+                          }}
+                        />
+                      )}
+                      {coupon.trim() &&
+                        !appliedCoupon &&
+                        !checkingCoupon &&
+                        (!couponOpen ||
+                          !couponMessage ||
+                          Object.keys(checkedCoupons).length > 0) && (
+                          <Typography variant="caption" color="text.secondary">
+                            {Object.keys(checkedCoupons).length
+                              ? '此套餐暂不适用，请更换套餐或清空优惠码。'
+                              : '下单时会核对优惠码，以下金额暂未计入优惠。'}
+                          </Typography>
+                        )}
                     </Stack>
-                  </XboardPanel>
-                </Grid>
-              )
-            })}
-          </Grid>
-        ) : (
-          <XboardEmpty title="暂无套餐" description="当前暂无可购买套餐。" />
+                    <Divider />
+                    {discount > 0 && (
+                      <Stack
+                        direction="row"
+                        sx={{ justifyContent: 'space-between' }}
+                      >
+                        <Typography variant="body2" color="text.secondary">
+                          优惠码抵扣
+                        </Typography>
+                        <Typography variant="body2" color="primary">
+                          −{money(discount)}
+                        </Typography>
+                      </Stack>
+                    )}
+                    {balanceDeduction > 0 && (
+                      <Stack
+                        direction="row"
+                        sx={{ justifyContent: 'space-between' }}
+                      >
+                        <Typography variant="body2" color="text.secondary">
+                          余额自动抵扣
+                        </Typography>
+                        <Typography variant="body2" color="primary">
+                          −{money(balanceDeduction)}
+                        </Typography>
+                      </Stack>
+                    )}
+                    <Stack
+                      direction="row"
+                      sx={{
+                        justifyContent: 'space-between',
+                        alignItems: 'baseline',
+                      }}
+                    >
+                      <Typography variant="body2">预计应付</Typography>
+                      <Typography
+                        sx={{
+                          fontSize: 26,
+                          fontWeight: 800,
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {money(estimated)}
+                      </Typography>
+                    </Stack>
+                    <XboardActionButton
+                      fullWidth
+                      startIcon={
+                        busyPlan === selected.key ? (
+                          <CircularProgress color="inherit" size={16} />
+                        ) : (
+                          <PaymentRounded />
+                        )
+                      }
+                      disabled={busy}
+                      onClick={() => void checkout(selected.plan)}
+                    >
+                      {busyPlan === selected.key ? '正在处理…' : '下单并支付'}
+                    </XboardActionButton>
+                    <Typography
+                      variant="caption"
+                      color="text.secondary"
+                      sx={{ textAlign: 'center' }}
+                    >
+                      {selected.changing && surplusEnabled
+                        ? '原套餐的剩余价值将在下单时抵扣，最终金额以订单为准。'
+                        : '最终金额以订单为准。'}
+                    </Typography>
+                  </>
+                )}
+              </Stack>
+            </XboardPanel>
+          </Box>
         )}
       </Stack>
+      {detail && (
+        <Dialog open onClose={() => setDetail(null)} maxWidth="xs" fullWidth>
+          <DialogTitle sx={{ overflowWrap: 'anywhere' }}>
+            {detail.name || '套餐详情'}
+          </DialogTitle>
+          <DialogContent dividers>
+            <Stack spacing={1.5}>
+              <Typography variant="body2" color="text.secondary">
+                {describePlan(detail)}
+              </Typography>
+              {planDescription(detail) && (
+                <Typography
+                  variant="body2"
+                  sx={{ whiteSpace: 'pre-line', overflowWrap: 'anywhere' }}
+                >
+                  {planDescription(detail)}
+                </Typography>
+              )}
+              {availablePeriods(detail).map(([key, label]) => (
+                <Stack
+                  key={key}
+                  direction="row"
+                  sx={{ justifyContent: 'space-between' }}
+                >
+                  <Typography variant="body2">{label}</Typography>
+                  <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                    {formatMoney(detail[key], detail.currency ?? currency)}
+                  </Typography>
+                </Stack>
+              ))}
+            </Stack>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setDetail(null)}>关闭</Button>
+          </DialogActions>
+        </Dialog>
+      )}
     </XboardPage>
   )
 }

@@ -65,11 +65,18 @@ export const LayoutTraffic = () => {
   }
   const valStyle: Pick<TypographyProps, 'component' | 'sx'> = {
     component: 'span',
-    sx: { flex: '1 1 56px', userSelect: 'none', textAlign: 'center' },
+    sx: {
+      flex: '1 1 56px',
+      userSelect: 'none',
+      fontSize: 13,
+      fontWeight: 600,
+      fontVariantNumeric: 'tabular-nums',
+      textAlign: 'left',
+    },
   }
   const unitStyle: Pick<TypographyProps, 'component' | 'color' | 'sx'> = {
     component: 'span',
-    color: 'grey.500',
+    color: 'text.secondary',
     sx: {
       flex: '0 1 27px',
       userSelect: 'none',
@@ -83,14 +90,14 @@ export const LayoutTraffic = () => {
       <Box sx={{ position: 'relative' }}>
         {trafficGraph && pageVisible && (
           <div
-            style={{ width: '100%', height: 60, marginBottom: 6 }}
+            style={{ width: '100%', height: 32, marginBottom: 5 }}
             onClick={trafficRef.current?.toggleStyle}
           >
             <TrafficGraph ref={trafficRef} />
           </div>
         )}
 
-        <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+        <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.45 }}>
           <Box
             title={`${t('home.components.traffic.metrics.uploadSpeed')}`}
             {...boxStyle}

@@ -34,6 +34,7 @@ async fn finalize_restored_verge_config(
     // Do NOT silently fallback to defaults; a broken/missing verge.yaml means restore failed.
     // Propagate the error so the UI/user can react accordingly.
     let mut restored = help::read_yaml::<IVerge>(&verge_path()?).await?;
+    restored.normalize_proxy_modes();
     restored.webdav_url = webdav_url;
     restored.webdav_username = webdav_username;
     restored.webdav_password = webdav_password;

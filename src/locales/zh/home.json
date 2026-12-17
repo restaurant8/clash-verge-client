@@ -29,19 +29,19 @@
   "components": {
     "proxyTun": {
       "actions": {
-        "enableProxy": "开启代理",
+        "enableProxy": "开启系统代理",
         "enableTunProxy": "开启网卡代理"
       },
       "status": {
         "systemProxyEnabled": "系统代理已启用，您的应用将通过代理访问网络",
-        "systemProxyDisabled": "如果超时/无法使用，请使用虚拟网卡模式",
-        "tunModeServiceRequired": "请点击蓝色小扳手安装服务",
-        "tunModeEnabled": "TUN 模式已启用，应用将通过虚拟网卡访问网络",
-        "tunModeDisabled": "TUN 模式已关闭，适用于特殊应用"
+        "systemProxyDisabled": "适用于浏览器等支持系统代理的应用",
+        "tunModeServiceRequired": "请先点击扳手图标安装服务",
+        "tunModeEnabled": "网卡代理已开启，系统代理已关闭",
+        "tunModeDisabled": "适用于不支持系统代理的游戏和应用"
       },
       "tooltips": {
-        "systemProxy": "修改操作系统的代理设置，如果开启失败，可手动修改操作系统的代理设置",
-        "tunMode": "TUN 模式可以接管所有应用流量，适用于特殊不遵循系统代理设置的应用"
+        "systemProxy": "开启系统代理会自动关闭网卡代理。",
+        "tunMode": "开启网卡代理会自动关闭系统代理。"
       }
     },
     "clashInfo": {
@@ -130,8 +130,8 @@
         "direct": "直连"
       },
       "descriptions": {
-        "rule": "基于预设规则智能判断流量走向，提供灵活的代理策略",
-        "global": "所有流量均通过代理服务器，适用于需要全局科学上网的场景",
+        "rule": "自动选择直连或代理，适合日常使用",
+        "global": "让接入代理的流量都使用所选线路",
         "direct": "所有流量不经过代理节点，但经过 Clash 内核转发连接目标服务器，适用于需要通过内核进行分流的特定场景"
       }
     }

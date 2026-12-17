@@ -1,10 +1,10 @@
 import { ContentCopyRounded } from '@mui/icons-material'
 import { Typography } from '@mui/material'
-import { useCallback, useRef } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { DialogRef, TooltipIcon } from '@/components/base'
-import { updateLastCheckTime } from '@/hooks/use-update'
+import { DialogRef, Switch, TooltipIcon } from '@/components/base'
+import { useVerge } from '@/hooks/use-verge'
 import {
   exitApp,
   exportDiagnosticInfo,
@@ -14,7 +14,7 @@ import {
   openLogsDir,
 } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
-import { checkUpdateSafe as checkUpdate } from '@/services/update'
+import { requestUpdateCheck } from '@/services/xboard/update'
 import { version } from '@root/package.json'
 
 import { BackupViewer } from './mods/backup-viewer'
@@ -25,7 +25,6 @@ import { LiteModeViewer } from './mods/lite-mode-viewer'
 import { MiscViewer } from './mods/misc-viewer'
 import { SettingItem, SettingList } from './mods/setting-comp'
 import { ThemeViewer } from './mods/theme-viewer'
-import { UpdateViewer } from './mods/update-viewer'
 
 interface Props {
   onError?: (err: Error) => void
@@ -39,23 +38,19 @@ const SettingVergeAdvanced = ({ onError: _ }: Props) => {
   const miscRef = useRef<DialogRef>(null)
   const themeRef = useRef<DialogRef>(null)
   const layoutRef = useRef<DialogRef>(null)
-  const updateRef = useRef<DialogRef>(null)
   const backupRef = useRef<DialogRef>(null)
   const liteModeRef = useRef<DialogRef>(null)
 
-  const onCheckUpdate = async () => {
+  const { verge, patchVerge } = useVerge()
+  const [savingAutoCheck, setSavingAutoCheck] = useState(false)
+  const changeAutoCheck = async (enabled: boolean) => {
+    setSavingAutoCheck(true)
     try {
-      const info = await checkUpdate()
-      updateLastCheckTime()
-      if (!info?.available) {
-        showNotice.success(
-          'settings.components.verge.advanced.notifications.latestVersion',
-        )
-      } else {
-        updateRef.current?.open()
-      }
-    } catch (err: any) {
-      showNotice.error(err)
+      await patchVerge({ auto_check_update: enabled })
+    } catch (error) {
+      showNotice.error(error)
+    } finally {
+      setSavingAutoCheck(false)
     }
   }
 
@@ -80,7 +75,6 @@ const SettingVergeAdvanced = ({ onError: _ }: Props) => {
       <HotkeyViewer ref={hotkeyRef} />
       <MiscViewer ref={miscRef} />
       <LayoutViewer ref={layoutRef} />
-      <UpdateViewer ref={updateRef} />
       <BackupViewer ref={backupRef} />
       <LiteModeViewer ref={liteModeRef} />
 
@@ -121,8 +115,21 @@ const SettingVergeAdvanced = ({ onError: _ }: Props) => {
         label={t('settings.components.verge.advanced.fields.openLogsDir')}
       />
 
+      <SettingItem label={t('settings.modals.misc.fields.autoCheckUpdate')}>
+        <Switch
+          checked={verge?.auto_check_update ?? true}
+          disabled={!verge || savingAutoCheck}
+          slotProps={{
+            input: {
+              'aria-label': t('settings.modals.misc.fields.autoCheckUpdate'),
+            },
+          }}
+          onChange={(_, checked) => void changeAutoCheck(checked)}
+        />
+      </SettingItem>
+
       <SettingItem
-        onClick={onCheckUpdate}
+        onClick={requestUpdateCheck}
         label={t('settings.components.verge.advanced.fields.checkUpdates')}
       />
 

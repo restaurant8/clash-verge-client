@@ -1,4 +1,4 @@
-import { alpha, createTheme, Theme as MuiTheme, Shadows } from '@mui/material'
+import { alpha, createTheme, Theme as MuiTheme } from '@mui/material'
 import {
   getCurrentWebviewWindow,
   WebviewWindow,
@@ -179,7 +179,64 @@ export const useCustomTheme = () => {
             default: dt.background_color,
           },
         },
-        shadows: Array(25).fill('none') as Shadows,
+        components: {
+          MuiButton: {
+            defaultProps: { disableElevation: true },
+            styleOverrides: {
+              root: {
+                borderRadius: 10,
+                fontWeight: 600,
+                textTransform: 'none',
+                minHeight: 36,
+                lineHeight: 1.45,
+                '&.MuiButton-sizeSmall': { minHeight: 30 },
+              },
+            },
+          },
+          MuiDialog: {
+            styleOverrides: {
+              paper: {
+                borderRadius: 18,
+                backgroundImage: 'none',
+                boxShadow: '0 20px 72px rgba(6,28,56,.22)',
+              },
+            },
+          },
+          MuiMenu: {
+            styleOverrides: {
+              paper: {
+                borderRadius: 12,
+                backgroundImage: 'none',
+                boxShadow: '0 8px 32px rgba(6,28,56,.16)',
+                border: '1px solid var(--panel-border-color)',
+              },
+            },
+          },
+          MuiOutlinedInput: {
+            styleOverrides: {
+              root: { borderRadius: 10 },
+              notchedOutline: {
+                borderColor: mode === 'light' ? '#CCD9E7' : '#395474',
+              },
+            },
+          },
+          MuiAlert: { styleOverrides: { root: { borderRadius: 12 } } },
+          MuiTableCell: {
+            styleOverrides: {
+              root: {
+                borderColor: 'var(--panel-border-color)',
+                fontVariantNumeric: 'tabular-nums',
+                paddingBlock: 12,
+              },
+              head: {
+                fontSize: 13,
+                fontWeight: 600,
+                color: 'var(--text-color)',
+                backgroundColor: mode === 'light' ? '#F3F7FB' : '#203451',
+              },
+            },
+          },
+        },
         typography: {
           fontFamily: setting.font_family
             ? `${setting.font_family}, ${dt.font_family}`
@@ -212,20 +269,20 @@ export const useCustomTheme = () => {
 
     const rootEle = document.documentElement
     if (rootEle) {
-      const backgroundColor = mode === 'light' ? '#ECECEC' : dt.background_color
+      const backgroundColor = mode === 'light' ? '#F3F7FC' : '#0D1A2B'
       const selectColor = mode === 'light' ? '#f5f5f5' : '#3E3E3E'
       const scrollColor = mode === 'light' ? '#90939980' : '#555555'
       const dividerColor =
         mode === 'light' ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.06)'
-      const layoutBackgroundColor = mode === 'light' ? '#f8fbf9' : '#1E1F27'
-      const pageBackgroundColor = mode === 'light' ? '#f3f5f4' : '#1E1F27'
+      const layoutBackgroundColor = mode === 'light' ? '#F3F7FC' : '#0D1A2B'
+      const pageBackgroundColor = mode === 'light' ? '#F3F7FC' : '#0D1A2B'
       const surfaceColor = mode === 'light' ? '#ffffff' : dt.background_color
       const panelBorderColor =
-        mode === 'light' ? '#dfe5e2' : 'rgba(255, 255, 255, 0.1)'
+        mode === 'light' ? '#DFE8F3' : 'rgba(255, 255, 255, 0.1)'
       const emptyBorderColor =
-        mode === 'light' ? '#d8e0dc' : 'rgba(255, 255, 255, 0.16)'
+        mode === 'light' ? '#d3e1ed' : 'rgba(255, 255, 255, 0.16)'
       const panelShadow =
-        mode === 'light' ? '0 1px 2px rgba(15, 23, 42, 0.03)' : 'none'
+        mode === 'light' ? '0 2px 5px rgba(21, 45, 69, 0.035)' : 'none'
       rootEle.setAttribute('data-theme', mode)
       rootEle.style.setProperty('color-scheme', mode)
       rootEle.style.setProperty('--divider-color', dividerColor)
@@ -296,7 +353,7 @@ export const useCustomTheme = () => {
         ::-webkit-scrollbar {
           width: 8px;
           height: 8px;
-          background-color: var(--scrollbar-bg);
+          background-color: transparent;
         }
         ::-webkit-scrollbar-thumb {
           background-color: var(--scrollbar-thumb);
@@ -324,20 +381,12 @@ export const useCustomTheme = () => {
           }
         }
 
-        /* 修复可能的白色边框 */
-        .MuiPaper-root {
-          border-color: var(--window-border-color) !important;
+        :focus-visible, .MuiButtonBase-root.Mui-focusVisible {
+          outline: 2px solid var(--primary-main);
+          outline-offset: 2px;
         }
-
-        /* 确保模态框和对话框也使用暗色主题 */
-        .MuiDialog-paper {
-          background-color: ${mode === 'light' ? '#ffffff' : '#2E303D'} !important;
-        }
-
-        /* 移除可能的白色点或线条 */
-        * {
-          outline: none !important;
-          box-shadow: none !important;
+        input:focus-visible, textarea:focus-visible, [role="combobox"]:focus-visible {
+          outline: none;
         }
       `
 

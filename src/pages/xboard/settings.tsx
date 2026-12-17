@@ -22,7 +22,7 @@ import ProxyControlSwitches from '@/components/shared/proxy-control-switches'
 import { XboardPage } from '@/components/xboard/xboard-page'
 import { XboardEmpty, XboardPanel } from '@/components/xboard/xboard-primitives'
 import { useXboard } from '@/providers/xboard-context'
-import { XBOARD_CHECK_UPDATE_EVENT } from '@/services/xboard/update'
+import { requestUpdateCheck } from '@/services/xboard/update'
 import { isTauriRuntime } from '@/utils/tauri'
 import { version as appVersion } from '@root/package.json'
 
@@ -75,7 +75,7 @@ const SettingsPage = () => {
           <Grid size={{ xs: 12, md: 6 }}>
             <XboardPanel title="代理控制">
               {isDesktopRuntime ? (
-                <ProxyControlSwitches noRightPadding />
+                <ProxyControlSwitches mode="both" noRightPadding />
               ) : (
                 <XboardEmpty
                   title="桌面端可用"
@@ -156,9 +156,7 @@ const SettingsPage = () => {
               variant="outlined"
               size="small"
               startIcon={<SystemUpdateAltRounded />}
-              onClick={() =>
-                window.dispatchEvent(new CustomEvent(XBOARD_CHECK_UPDATE_EVENT))
-              }
+              onClick={requestUpdateCheck}
             >
               检查更新
             </Button>

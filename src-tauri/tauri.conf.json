@@ -1,5 +1,5 @@
 {
-  "version": "2.5.7",
+  "version": "2.5.8",
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "bundle": {
     "active": true,
@@ -31,7 +31,10 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY4NjlGNkM4MzU2ODA5MzkKUldRNUNXZzF5UFpwK0FadFQzVWU4OXpiYk93SW4xS1V2SlVLaDBYcEpiU1RxR3pxWWNRZnpMT0oK",
-      "endpoints": ["https://a.4iox.com/update.json"],
+      "endpoints": [
+        "https://dark-fo.rest/download/update.json",
+        "https://a.4iox.com/update.json"
+      ],
       "windows": {
         "installMode": "passive"
       }

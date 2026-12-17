@@ -19,6 +19,7 @@ import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useSystemState } from '@/hooks/use-system-state'
 import { useVerge } from '@/hooks/use-verge'
 import { showNotice } from '@/services/notice-service'
+import { proxyTogglePatch } from '@/services/proxy-mode'
 import { isTauriRuntime } from '@/utils/tauri'
 
 const SysproxyViewer = lazy(() =>
@@ -34,7 +35,7 @@ const TunViewer = lazy(() =>
 
 interface ProxySwitchProps {
   label?: string
-  mode?: 'system' | 'tun'
+  mode?: 'system' | 'tun' | 'both'
   onError?: (err: Error) => void
   noRightPadding?: boolean
 }
@@ -53,7 +54,7 @@ interface SwitchRowProps {
 
 /**
  * 抽取的子组件：统一的开关 UI
- * active = 真实状态OS/配置 乐观更新
+ * 等待原生配置提交完成后再切换，避免切换过程中两个开关都显示为开启。
  */
 const SwitchRow = ({
   label,
@@ -67,29 +68,11 @@ const SwitchRow = ({
   highlight,
 }: SwitchRowProps) => {
   const theme = useTheme()
-  const [checked, setChecked] = useState(active)
-  const [pending, setPending] = useState(false)
-  const pendingRef = useRef(false)
-
-  if (pendingRef.current) {
-    if (active === checked) pendingRef.current = false
-  } else if (checked !== active) {
-    setChecked(active)
-  }
-
   const handleChange = (_: React.ChangeEvent, value: boolean) => {
-    pendingRef.current = true
-    setPending(true)
-    setChecked(value)
-    onToggle(value)
-      .catch((err: any) => {
-        setChecked(active)
-        onError?.(err)
-      })
-      .finally(() => {
-        pendingRef.current = false
-        setPending(false)
-      })
+    onToggle(value).catch((error) => {
+      if (onError) onError(error)
+      else showNotice.error(error)
+    })
   }
 
   return (
@@ -144,8 +127,8 @@ const SwitchRow = ({
 
       <Switch
         edge="end"
-        disabled={disabled || pending}
-        checked={checked}
+        disabled={disabled}
+        checked={active}
         onChange={handleChange}
         sx={{ flex: '0 0 auto' }}
       />
@@ -163,8 +146,11 @@ const ProxyControlSwitches = ({
   const { verge, mutateVerge, patchVerge } = useVerge()
   const { installServiceAndRestartCore } = useServiceInstaller()
   const { uninstallServiceAndRestartCore } = useServiceUninstaller()
-  const { indicator: systemProxyIndicator, toggleSystemProxy } =
-    useSystemProxyState()
+  const {
+    indicator: systemProxyIndicator,
+    toggleSystemProxy,
+    invalidateProxyState,
+  } = useSystemProxyState()
   const { isServiceOk, isTunModeAvailable, mutateSystemState } =
     useSystemState()
 
@@ -179,14 +165,32 @@ const ProxyControlSwitches = ({
     [],
   )
 
+  const [switching, setSwitching] = useState(false)
+  const changeProxy = useLockFn(async (change: () => Promise<void>) => {
+    setSwitching(true)
+    try {
+      await change()
+    } finally {
+      setSwitching(false)
+    }
+  })
+
   const handleTunToggle = async (value: boolean) => {
     if (!isTunModeAvailable) {
       const msgKey = 'settings.sections.proxyControl.tooltips.tunUnavailable'
       showErrorNotice(msgKey)
       throw new Error(t(msgKey))
     }
-    mutateVerge({ ...verge, enable_tun_mode: value }, false)
-    await patchVerge({ enable_tun_mode: value })
+    const systemActive =
+      systemProxyIndicator || Boolean(verge?.enable_system_proxy)
+    try {
+      await patchVerge(proxyTogglePatch('tun', value, systemActive))
+    } catch (error) {
+      mutateVerge()
+      throw error
+    } finally {
+      if (value && systemActive) await invalidateProxyState()
+    }
   }
 
   const onInstallService = useLockFn(async () => {
@@ -213,8 +217,10 @@ const ProxyControlSwitches = ({
   const switchMode =
     mode ??
     (label === t('settings.sections.system.toggles.tunMode') ? 'tun' : 'system')
-  const isSystemProxyMode = switchMode === 'system'
-  const isTunMode = switchMode === 'tun'
+  const systemActive =
+    systemProxyIndicator && !(isTunModeAvailable && enable_tun_mode)
+  const isSystemProxyMode = switchMode !== 'tun'
+  const isTunMode = switchMode !== 'system'
 
   return (
     <Box sx={{ width: '100%', pr: noRightPadding ? 1 : 2 }}>
@@ -223,33 +229,34 @@ const ProxyControlSwitches = ({
           label={
             label ?? t('settings.sections.proxyControl.fields.systemProxy')
           }
-          active={systemProxyIndicator}
+          active={systemActive}
           infoTitle={t('settings.sections.proxyControl.tooltips.systemProxy')}
           onInfoClick={() =>
             canOpenPlatformDialogs
               ? sysproxyRef.current?.open()
               : showNotice.info('系统代理详细设置需要在桌面客户端中打开')
           }
-          onToggle={(value) => toggleSystemProxy(value)}
+          disabled={switching}
+          onToggle={(value) => changeProxy(() => toggleSystemProxy(value))}
           onError={onError}
-          highlight={systemProxyIndicator}
+          highlight={systemActive}
         />
       )}
 
       {isTunMode && (
         <SwitchRow
           label={label ?? t('settings.sections.proxyControl.fields.tunMode')}
-          active={enable_tun_mode || false}
+          active={isTunModeAvailable && Boolean(enable_tun_mode)}
           infoTitle={t('settings.sections.proxyControl.tooltips.tunMode')}
           onInfoClick={() =>
             canOpenPlatformDialogs
               ? tunRef.current?.open()
               : showNotice.info('TUN 详细设置需要在桌面客户端中打开')
           }
-          onToggle={handleTunToggle}
+          onToggle={(value) => changeProxy(() => handleTunToggle(value))}
           onError={onError}
-          disabled={!isTunModeAvailable}
-          highlight={enable_tun_mode || false}
+          disabled={switching || !isTunModeAvailable}
+          highlight={isTunModeAvailable && Boolean(enable_tun_mode)}
           extraIcons={
             <>
               {!isTunModeAvailable && (

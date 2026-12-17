@@ -1,13 +1,14 @@
 import {
+  DataUsageRounded,
   DownloadRounded,
   RefreshRounded,
   UploadRounded,
 } from '@mui/icons-material'
 import {
+  alpha,
+  Box,
   Button,
-  Chip,
   CircularProgress,
-  Grid,
   Stack,
   Table,
   TableBody,
@@ -21,11 +22,7 @@ import { useLockFn } from 'ahooks'
 import { useEffect, useMemo, useState } from 'react'
 
 import { XboardPage } from '@/components/xboard/xboard-page'
-import {
-  XboardEmpty,
-  XboardMetric,
-  XboardPanel,
-} from '@/components/xboard/xboard-primitives'
+import { XboardEmpty, XboardPanel } from '@/components/xboard/xboard-primitives'
 import { useXboard } from '@/providers/xboard-context'
 import { formatBytes, formatDateTime } from '@/services/xboard/format'
 
@@ -80,10 +77,31 @@ const TrafficRecordsPage = () => {
   if (!featureEnabled) {
     return (
       <XboardPage title="流量记录">
-        <XboardEmpty title="后台未开启流量记录" />
+        <XboardEmpty title="暂未开放流量记录" />
       </XboardPage>
     )
   }
+
+  const totals = [
+    {
+      label: '流量合计',
+      value: summary.upload + summary.download,
+      icon: DataUsageRounded,
+      color: 'primary',
+    },
+    {
+      label: '上传',
+      value: summary.upload,
+      icon: UploadRounded,
+      color: 'secondary',
+    },
+    {
+      label: '下载',
+      value: summary.download,
+      icon: DownloadRounded,
+      color: 'primary',
+    },
+  ] as const
 
   return (
     <XboardPage
@@ -101,39 +119,89 @@ const TrafficRecordsPage = () => {
           disabled={refreshingLogs}
           onClick={() => void refreshLogs()}
         >
-          刷新记录
+          刷新
         </Button>
       }
     >
-      <Stack spacing={2}>
-        <Grid container spacing={1.5}>
-          <Grid size={{ xs: 12, md: 4 }}>
-            <XboardMetric
-              label="本月上传"
-              value={formatBytes(summary.upload)}
-              helper={<UploadRounded fontSize="small" />}
-            />
-          </Grid>
-          <Grid size={{ xs: 12, md: 4 }}>
-            <XboardMetric
-              label="本月下载"
-              value={formatBytes(summary.download)}
-              helper={<DownloadRounded fontSize="small" />}
-            />
-          </Grid>
-          <Grid size={{ xs: 12, md: 4 }}>
-            <XboardMetric
-              label="本月合计"
-              value={formatBytes(summary.upload + summary.download)}
-              helper={`${trafficLogs.length} 条记录`}
-            />
-          </Grid>
-        </Grid>
-
-        <XboardPanel title="官方流量记录">
-          {trafficLogs.length ? (
-            <TableContainer>
-              <Table size="small">
+      {trafficLogs.length ? (
+        <Stack spacing={2}>
+          <XboardPanel sx={{ px: 0 }}>
+            <Box
+              sx={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+              }}
+            >
+              {totals.map(({ label, value, icon: Icon, color }) => (
+                <Stack
+                  key={label}
+                  spacing={0.9}
+                  sx={{
+                    px: 'clamp(14px, 2.5vw, 32px)',
+                    '& + &': {
+                      borderLeft: '1px solid var(--panel-border-color)',
+                    },
+                  }}
+                >
+                  <Stack
+                    direction="row"
+                    spacing={0.8}
+                    sx={{ alignItems: 'center' }}
+                  >
+                    <Box
+                      sx={(theme) => ({
+                        bgcolor: alpha(theme.palette[color].main, 0.1),
+                        color: theme.palette[color].main,
+                        borderRadius: '8px',
+                        display: 'grid',
+                        placeItems: 'center',
+                        width: 26,
+                        height: 26,
+                      })}
+                    >
+                      <Icon sx={{ fontSize: 18 }} />
+                    </Box>
+                    <Typography variant="body2" color="text.secondary">
+                      {label}
+                    </Typography>
+                  </Stack>
+                  <Typography
+                    sx={{
+                      fontVariantNumeric: 'tabular-nums',
+                      fontWeight: 700,
+                      fontSize: 'clamp(20px, 2.55vw, 28px)',
+                      letterSpacing: '-0.4px',
+                      lineHeight: 1.3,
+                    }}
+                  >
+                    {formatBytes(value)}
+                  </Typography>
+                </Stack>
+              ))}
+            </Box>
+          </XboardPanel>
+          <XboardPanel
+            title="用量明细"
+            action={
+              <Typography variant="body2" color="text.secondary">
+                共 {trafficLogs.length} 条记录
+              </Typography>
+            }
+            sx={{ pb: 0.5 }}
+          >
+            <TableContainer sx={{ borderRadius: '10px' }}>
+              <Table
+                aria-label="流量明细"
+                size="small"
+                sx={{
+                  '& .MuiTableCell-root': {
+                    px: 'clamp(8px, 1.4vw, 18px)',
+                    whiteSpace: 'nowrap',
+                    fontSize: 13,
+                  },
+                  '& tbody tr:last-of-type td': { borderBottom: 0 },
+                }}
+              >
                 <TableHead>
                   <TableRow>
                     <TableCell>时间</TableCell>
@@ -153,28 +221,42 @@ const TrafficRecordsPage = () => {
 
                     return (
                       <TableRow
+                        hover
                         key={`${item.record_at ?? 'record'}-${item.u ?? 0}-${item.d ?? 0}-${item.server_rate ?? 1}`}
                       >
                         <TableCell>
-                          <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                            {formatDateTime(item.record_at)}
-                          </Typography>
+                          {item.record_at
+                            ? formatDateTime(item.record_at)
+                            : '—'}
                         </TableCell>
-                        <TableCell align="right">
+                        <TableCell
+                          align="right"
+                          sx={{ color: 'text.secondary' }}
+                        >
                           {formatBytes(upload)}
                         </TableCell>
-                        <TableCell align="right">
+                        <TableCell
+                          align="right"
+                          sx={{ color: 'text.secondary' }}
+                        >
                           {formatBytes(download)}
                         </TableCell>
-                        <TableCell align="right">
+                        <TableCell align="right" sx={{ fontWeight: 700 }}>
                           {formatBytes(total)}
                         </TableCell>
                         <TableCell align="right">
-                          <Chip
-                            size="small"
-                            variant="outlined"
-                            label={item.server_rate ?? 1}
-                          />
+                          <Box
+                            component="span"
+                            sx={{
+                              bgcolor: 'action.hover',
+                              borderRadius: '6px',
+                              px: 0.9,
+                              py: 0.35,
+                              fontSize: 12,
+                            }}
+                          >
+                            {item.server_rate ?? 1}×
+                          </Box>
                         </TableCell>
                       </TableRow>
                     )
@@ -182,11 +264,14 @@ const TrafficRecordsPage = () => {
                 </TableBody>
               </Table>
             </TableContainer>
-          ) : (
-            <XboardEmpty title="暂无流量记录" />
-          )}
-        </XboardPanel>
-      </Stack>
+          </XboardPanel>
+        </Stack>
+      ) : (
+        <XboardEmpty
+          title="暂无流量记录"
+          description="有流量记录后，就能在这里查看上传和下载用量。"
+        />
+      )}
     </XboardPage>
   )
 }

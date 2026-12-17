@@ -8,6 +8,8 @@ use bitflags::bitflags;
 use clash_verge_draft::SharedDraft;
 use clash_verge_logging::{Type, logging, logging_error};
 use serde_yaml_ng::Mapping;
+use std::borrow::Cow;
+use tokio::sync::Mutex;
 
 /// Patch Clash configuration
 pub async fn patch_clash(patch: &Mapping) -> Result<()> {
@@ -198,8 +200,42 @@ fn determine_update_flags(patch: &IVerge) -> UpdateFlags {
     update_flags
 }
 
+// A sparse patch from the tray or a hotkey names only the switch being
+// toggled. Add the other switch only when it actually needs turning off.
+fn exclusive_proxy_patch<'a>(patch: &'a IVerge, current: &IVerge) -> Cow<'a, IVerge> {
+    let mut effective = Cow::Borrowed(patch);
+    match (patch.enable_system_proxy, patch.enable_tun_mode) {
+        (Some(true), Some(true)) => {
+            effective.to_mut().normalize_proxy_modes();
+        }
+        (Some(true), None) if current.enable_tun_mode == Some(true) => {
+            effective.to_mut().enable_tun_mode = Some(false);
+        }
+        (None, Some(true)) if current.enable_system_proxy == Some(true) => {
+            effective.to_mut().enable_system_proxy = Some(false);
+        }
+        _ => {}
+    }
+    effective
+}
+
+async fn apply_system_proxy() -> Result<()> {
+    sysopt::Sysopt::global().update_sysproxy().await?;
+    sysopt::Sysopt::global().refresh_guard().await;
+    Ok(())
+}
+
 #[allow(clippy::cognitive_complexity)]
-async fn process_terminated_flags(update_flags: UpdateFlags, patch: &IVerge) -> Result<()> {
+async fn process_terminated_flags(mut update_flags: UpdateFlags, patch: &IVerge) -> Result<()> {
+    // Release the old mode first. The reverse direction already disables
+    // TUN in CLASH_CONFIG before applying SYS_PROXY below.
+    if update_flags.contains(UpdateFlags::SYS_PROXY)
+        && patch.enable_system_proxy == Some(false)
+        && patch.enable_tun_mode == Some(true)
+    {
+        apply_system_proxy().await?;
+        update_flags.remove(UpdateFlags::SYS_PROXY);
+    }
     // Process updates based on flags
     if update_flags.contains(UpdateFlags::RESTART_CORE) {
         Config::generate().await?;
@@ -221,8 +257,7 @@ async fn process_terminated_flags(update_flags: UpdateFlags, patch: &IVerge) -> 
         clash_verge_i18n::set_locale(language.as_str());
     }
     if update_flags.contains(UpdateFlags::SYS_PROXY) {
-        sysopt::Sysopt::global().update_sysproxy().await?;
-        sysopt::Sysopt::global().refresh_guard().await;
+        apply_system_proxy().await?;
     }
     if update_flags.contains(UpdateFlags::HOTKEY)
         && let Some(hotkeys) = &patch.hotkeys
@@ -265,23 +300,51 @@ async fn process_terminated_flags(update_flags: UpdateFlags, patch: &IVerge) -> 
     Ok(())
 }
 
+// Once the draft has been discarded, both appliers read the last committed
+// configuration. Try the second even if restoring the first one fails.
+async fn restore_proxy_mode(previous: &IVerge) {
+    let mut actions = [UpdateFlags::CLASH_CONFIG, UpdateFlags::SYS_PROXY];
+    if previous.enable_tun_mode == Some(true) {
+        actions.reverse();
+    }
+    for action in actions {
+        logging_error!(Type::ProxyMode, process_terminated_flags(action, previous).await);
+    }
+    tray::Tray::global().update_menu_and_icon().await;
+    logging_error!(Type::Tray, tray::Tray::global().update_tooltip().await);
+    handle::Handle::refresh_verge();
+}
+
 pub async fn patch_verge(patch: &IVerge, not_save_file: bool) -> Result<()> {
-    Config::verge().await.edit_draft(|d| d.patch_config(patch));
+    // All patches share one draft. Serialize the read, mode change and commit
+    // so a simultaneous tray or frontend patch cannot apply a partial switch.
+    static PATCH_LOCK: Mutex<()> = Mutex::const_new(());
+    let _guard = PATCH_LOCK.lock().await;
+    let verge = Config::verge().await;
+    let previous = verge.data_arc();
+    let patch = exclusive_proxy_patch(patch, &previous);
+    let switching = matches!(
+        (patch.enable_system_proxy, patch.enable_tun_mode),
+        (Some(true), Some(false)) | (Some(false), Some(true))
+    );
+    verge.edit_draft(|d| d.patch_config(&patch));
 
-    let update_flags = determine_update_flags(patch);
+    let update_flags = determine_update_flags(&patch);
     logging!(debug, Type::Setup, "Determined update flags: {:?}", update_flags);
-    let process_flag_result: std::result::Result<(), anyhow::Error> = {
-        process_terminated_flags(update_flags, patch).await?;
-        Ok(())
-    };
-
-    if let Err(err) = process_flag_result {
-        Config::verge().await.discard();
+    let mut result = process_terminated_flags(update_flags, &patch).await;
+    if switching && !not_save_file && result.is_ok() {
+        result = verge.latest_arc().save_file().await;
+    }
+    if let Err(err) = result {
+        verge.discard();
+        if switching && !handle::Handle::global().is_exiting() {
+            restore_proxy_mode(&previous).await;
+        }
         return Err(err);
     }
-    Config::verge().await.apply();
+    verge.apply();
     logging_error!(Type::Backup, AutoBackupManager::global().refresh_settings().await);
-    if !not_save_file {
+    if !not_save_file && !switching {
         // 分离数据获取和异步调用
         let verge_data = Config::verge().await.data_arc();
         logging!(debug, Type::Setup, "Saving app configuration to file...");
@@ -294,4 +357,79 @@ pub async fn fetch_verge_config() -> Result<SharedDraft<IVerge>> {
     let draft = Config::verge().await;
     let data = draft.data_arc();
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IVerge, UpdateFlags, determine_update_flags, exclusive_proxy_patch};
+
+    fn proxy_patch(system: Option<bool>, tun: Option<bool>) -> IVerge {
+        IVerge {
+            enable_system_proxy: system,
+            enable_tun_mode: tun,
+            ..IVerge::default()
+        }
+    }
+
+    fn proxy_flags(system: Option<bool>, tun: Option<bool>) -> UpdateFlags {
+        let patch = proxy_patch(system, tun);
+        determine_update_flags(&exclusive_proxy_patch(&patch, &IVerge::default()))
+    }
+
+    #[test]
+    fn system_proxy_toggle_leaves_inactive_tun_alone() {
+        for enabled in [true, false] {
+            assert_eq!(
+                proxy_flags(Some(enabled), None),
+                UpdateFlags::SYS_PROXY | UpdateFlags::GROUP_SYS_TRAY
+            );
+        }
+    }
+
+    #[test]
+    fn tun_toggle_leaves_inactive_system_proxy_alone() {
+        let tun_flags = UpdateFlags::CLASH_CONFIG | UpdateFlags::GROUP_SYS_TRAY;
+        assert_eq!(proxy_flags(None, Some(false)), tun_flags);
+        #[cfg(target_os = "linux")]
+        let tun_flags = tun_flags | UpdateFlags::RESTART_CORE;
+        assert_eq!(proxy_flags(None, Some(true)), tun_flags);
+    }
+
+    #[test]
+    fn disabling_both_proxies_updates_core_system_and_tray() {
+        assert_eq!(
+            proxy_flags(Some(false), Some(false)),
+            UpdateFlags::CLASH_CONFIG | UpdateFlags::SYS_PROXY | UpdateFlags::GROUP_SYS_TRAY
+        );
+    }
+
+    #[test]
+    fn enabling_either_mode_replaces_the_active_one() {
+        for system in [true, false] {
+            let current = proxy_patch(Some(!system), Some(system));
+            let sparse = proxy_patch(system.then_some(true), (!system).then_some(true));
+            let explicit = proxy_patch(Some(system), Some(!system));
+            for patch in [sparse, explicit] {
+                let effective = exclusive_proxy_patch(&patch, &current);
+                assert_eq!(effective.enable_system_proxy, Some(system));
+                assert_eq!(effective.enable_tun_mode, Some(!system));
+                assert!(
+                    determine_update_flags(&effective)
+                        .contains(UpdateFlags::SYS_PROXY | UpdateFlags::CLASH_CONFIG | UpdateFlags::GROUP_SYS_TRAY)
+                );
+                let mut next = current.clone();
+                next.patch_config(&effective);
+                assert_eq!(next.enable_system_proxy, Some(system));
+                assert_eq!(next.enable_tun_mode, Some(!system));
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_request_defaults_to_system_proxy() {
+        let patch = proxy_patch(Some(true), Some(true));
+        let effective = exclusive_proxy_patch(&patch, &IVerge::default());
+        assert_eq!(effective.enable_system_proxy, Some(true));
+        assert_eq!(effective.enable_tun_mode, Some(false));
+    }
 }

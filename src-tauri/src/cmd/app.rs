@@ -4,11 +4,19 @@ use crate::{cmd::StringifyErr as _, feat, utils::dirs};
 use smartstring::alias::String;
 use tauri::{AppHandle, Manager as _};
 
+// Opening a URL or folder can synchronously wait on the shell. Never run
+// that wait on the WebView event loop or an async executor worker.
+async fn open_external(target: impl AsRef<std::ffi::OsStr> + Send + 'static) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || open::that(target).stringify_err())
+        .await
+        .map_err(|_| "Failed to open external target")?
+}
+
 /// 打开应用程序所在目录
 #[tauri::command]
 pub async fn open_app_dir() -> CmdResult<()> {
     let app_dir = dirs::app_home_dir().stringify_err()?;
-    open::that(app_dir).stringify_err()
+    open_external(app_dir).await
 }
 
 /// 打开核心所在目录
@@ -16,20 +24,20 @@ pub async fn open_app_dir() -> CmdResult<()> {
 pub async fn open_core_dir() -> CmdResult<()> {
     let core_dir = tauri::utils::platform::current_exe().stringify_err()?;
     let core_dir = core_dir.parent().ok_or("failed to get core dir")?;
-    open::that(core_dir).stringify_err()
+    open_external(core_dir.to_path_buf()).await
 }
 
 /// 打开日志目录
 #[tauri::command]
 pub async fn open_logs_dir() -> CmdResult<()> {
     let log_dir = dirs::app_logs_dir().stringify_err()?;
-    open::that(log_dir).stringify_err()
+    open_external(log_dir).await
 }
 
 /// 打开网页链接
 #[tauri::command]
-pub fn open_web_url(url: String) -> CmdResult<()> {
-    open::that(url.as_str()).stringify_err()
+pub async fn open_web_url(url: String) -> CmdResult<()> {
+    open_external(url.to_string()).await
 }
 
 /// 打开/关闭开发者工具
@@ -72,8 +80,10 @@ pub fn get_app_dir() -> CmdResult<String> {
 
 /// 获取当前自启动状态
 #[tauri::command]
-pub fn get_auto_launch_status() -> CmdResult<bool> {
-    autostart::get_launch_status().stringify_err()
+pub async fn get_auto_launch_status() -> CmdResult<bool> {
+    tauri::async_runtime::spawn_blocking(|| autostart::get_launch_status().stringify_err())
+        .await
+        .map_err(|_| "Failed to query startup settings")?
 }
 
 /// 下载图标缓存

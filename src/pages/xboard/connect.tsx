@@ -24,7 +24,6 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material'
-import { LogicalSize } from '@tauri-apps/api/dpi'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useLockFn } from 'ahooks'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -35,19 +34,14 @@ import { ClashModeCard } from '@/components/home/clash-mode-card'
 import { EnhancedCard } from '@/components/home/enhanced-card'
 import { ProxyTunCard } from '@/components/home/proxy-tun-card'
 import { XboardPage } from '@/components/xboard/xboard-page'
-import {
-  XboardActionButton,
-  XboardMetric,
-  XboardPanel,
-  XboardStatusChip,
-  XboardTrafficBar,
-} from '@/components/xboard/xboard-primitives'
+import { XboardActionButton } from '@/components/xboard/xboard-primitives'
 import { useXboard } from '@/providers/xboard-context'
-import { formatBytes, formatDateTime } from '@/services/xboard/format'
+import { showNotice } from '@/services/notice-service'
 import {
   clearRememberedLogin,
   readRememberedLogin,
   saveRememberedLogin,
+  supportsRememberedLogin,
 } from '@/services/xboard/remembered-login'
 import type {
   XboardRecord,
@@ -55,12 +49,9 @@ import type {
 } from '@/services/xboard/types'
 import { isTauriRuntime } from '@/utils/tauri'
 
-type LoginMode = 'login' | 'register' | 'forgot'
+import HomeDashboard from './home-dashboard'
 
-const AUTH_WINDOW_WIDTH = 520
-const AUTH_WINDOW_MIN_HEIGHT = 520
-const AUTH_WINDOW_DEFAULT_HEIGHT = 560
-const AUTH_WINDOW_MAX_HEIGHT = 840
+type LoginMode = 'login' | 'register' | 'forgot'
 
 const hasValue = (value: unknown) =>
   value !== undefined && value !== null && value !== ''
@@ -670,7 +661,7 @@ const AuthPanel = () => {
     refreshRemoteConfig,
     enterOfflineMode,
   } = useXboard()
-  const authContentRef = useRef<HTMLDivElement | null>(null)
+  const fieldsRef = useRef<HTMLDivElement | null>(null)
   const [mode, setMode] = useState<LoginMode>('login')
   const [email, setEmail] = useState('')
   const [registerEmailLocal, setRegisterEmailLocal] = useState('')
@@ -682,6 +673,8 @@ const AuthPanel = () => {
   const [success, setSuccess] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [sendingCode, setSendingCode] = useState(false)
+  const loginEditedRef = useRef(false)
+  const canRemember = supportsRememberedLogin()
   const [rememberPassword, setRememberPassword] = useState(false)
   const [showPassword, setShowPassword] = useState(false)
   const [loadingRemembered, setLoadingRemembered] = useState(true)
@@ -750,47 +743,11 @@ const AuthPanel = () => {
     !modeDisabled &&
     !refreshing &&
     !submitting
-  const authWindowContentKey = [
-    mode,
-    usesRegisterEmailSuffixSelect ? 'suffix' : '',
-    needsEmailCode ? 'email-code' : '',
-    captchaVisible ? 'captcha' : '',
-    error ? 'error' : '',
-    success ? 'success' : '',
-  ].join(':')
-
+  // The native window is sized once by Layout. Late captcha/validation content
+  // must stay inside the scrolling field area, above the fixed action row.
   useEffect(() => {
-    if (!isTauriRuntime()) return
-
-    let disposed = false
-
-    const resizeAuthWindow = async () => {
-      await new Promise<void>((resolve) => {
-        requestAnimationFrame(() => resolve())
-      })
-      if (disposed) return
-
-      const contentHeight = authContentRef.current?.scrollHeight ?? 0
-      const nextHeight = Math.min(
-        Math.max(contentHeight + 80, AUTH_WINDOW_DEFAULT_HEIGHT),
-        AUTH_WINDOW_MAX_HEIGHT,
-      )
-      const window = getCurrentWindow()
-
-      await window.setMinSize(
-        new LogicalSize(AUTH_WINDOW_WIDTH, AUTH_WINDOW_MIN_HEIGHT),
-      )
-      await window.setSize(new LogicalSize(AUTH_WINDOW_WIDTH, nextHeight))
-    }
-
-    void resizeAuthWindow().catch((error) => {
-      console.warn('[AuthPanel] failed to resize auth window:', error)
-    })
-
-    return () => {
-      disposed = true
-    }
-  }, [authWindowContentKey])
+    fieldsRef.current?.scrollTo({ top: 0 })
+  }, [mode, error, success])
 
   useEffect(() => {
     let disposed = false
@@ -799,7 +756,7 @@ const AuthPanel = () => {
       const remembered = await readRememberedLogin()
       if (disposed) return
 
-      if (remembered) {
+      if (remembered && !loginEditedRef.current) {
         setEmail(remembered.email)
         setPassword(remembered.password)
         setRememberPassword(true)
@@ -808,7 +765,10 @@ const AuthPanel = () => {
     }
 
     void restoreRememberedLogin().catch(() => {
-      if (!disposed) setLoadingRemembered(false)
+      if (!disposed) {
+        setLoadingRemembered(false)
+        showNotice.info('无法读取系统保存的登录信息，请手动输入。')
+      }
     })
 
     return () => {
@@ -830,7 +790,7 @@ const AuthPanel = () => {
       return
     }
     if (captchaRequiredForCode && !getCaptchaSiteKey(authSettings)) {
-      setError('人机验证配置缺少站点密钥，请联系支持')
+      setError('暂时无法完成安全验证，请联系客服')
       return
     }
     if (captchaRequiredForCode && !captchaToken) {
@@ -870,8 +830,8 @@ const AuthPanel = () => {
     void refreshRemoteConfig().catch((err) => {
       setError(
         err instanceof Error
-          ? cleanDisplayText(err.message, '远程配置刷新失败，请稍后重试')
-          : '远程配置刷新失败，请稍后重试',
+          ? cleanDisplayText(err.message, '暂时无法加载账号设置，请稍后重试')
+          : '暂时无法加载账号设置，请稍后重试',
       )
     })
   }, [mode, refreshRemoteConfig])
@@ -894,19 +854,19 @@ const AuthPanel = () => {
       if (mode === 'login') {
         await login(normalizedEmail, password)
         if (rememberPassword) {
-          await saveRememberedLogin(normalizedEmail, password).catch(() => {})
-        } else {
-          clearRememberedLogin()
+          await saveRememberedLogin(normalizedEmail, password).catch(() => {
+            showNotice.error('登录成功，但系统未能保存密码。')
+          })
         }
         return
       }
 
       if (mode === 'register') {
         if (!authSettings.registerEnabled) {
-          throw new Error('注册入口当前由云端关闭')
+          throw new Error('暂未开放注册')
         }
         if (captchaRequiredForSubmit && !getCaptchaSiteKey(authSettings)) {
-          throw new Error('人机验证配置缺少站点密钥，请联系支持')
+          throw new Error('暂时无法完成安全验证，请联系客服')
         }
         if (captchaRequiredForSubmit && !captchaToken) {
           throw new Error('请先完成人机验证')
@@ -929,7 +889,7 @@ const AuthPanel = () => {
       }
 
       if (!authSettings.forgotEnabled) {
-        throw new Error('找回密码当前由云端关闭')
+        throw new Error('暂时无法重置密码')
       }
       if (!normalizedEmailCode) {
         throw new Error('请填写邮箱验证码')
@@ -942,6 +902,7 @@ const AuthPanel = () => {
       })
       setMode('login')
       setPassword('')
+      setShowPassword(false)
       setEmailCode('')
       setVerificationSent(false)
       setCaptchaToken('')
@@ -963,321 +924,600 @@ const AuthPanel = () => {
   })
 
   const brandName = cleanDisplayText(remote.remoteConfig.APP_NAME, 'MuaCloud')
-  const modeTitle =
-    mode === 'login'
-      ? '登录账户'
-      : mode === 'register'
-        ? '创建账户'
-        : '找回密码'
-  const modeSubtitle =
-    mode === 'login'
-      ? cleanDisplayText(
-          remote.remoteConfig.login_title,
-          '欢迎回来，继续畅享稳定服务',
-        )
-      : mode === 'register'
-        ? '注册后即可开通套餐，开始使用专属加速服务'
-        : '验证邮箱后重设密码，继续使用你的账户'
+  const welcome = cleanDisplayText(remote.remoteConfig.login_title, '')
   const passwordLabel = mode === 'forgot' ? '新密码' : '密码'
   const submitLabel =
     mode === 'login' ? '登录' : mode === 'register' ? '注册并登录' : '重置密码'
-  const closeAuthWindow = () => {
-    if (isTauriRuntime()) {
-      void getCurrentWindow().close()
-    }
+  const changeMode = (value: LoginMode) => {
+    loginEditedRef.current = true
+    setPassword('')
+    setShowPassword(false)
+    setMode(value)
+    setError('')
+    setSuccess('')
+    setEmailCode('')
+    setVerificationSent(false)
+    setCaptchaToken('')
+    setCaptchaResetKey((current) => current + 1)
   }
 
   return (
     <Box
-      sx={{
-        minHeight: '100%',
-        display: 'flex',
-        alignItems: 'flex-start',
-        justifyContent: 'center',
-        pt: { xs: 4, sm: 5 },
-        px: { xs: 2, md: 3 },
-        pb: 2,
-        bgcolor: 'background.paper',
-        boxSizing: 'border-box',
-        overflowY: 'auto',
-        position: 'relative',
-      }}
       data-tauri-drag-region="true"
+      sx={({ palette }) => {
+        const dark = palette.mode === 'dark'
+        return {
+          '--auth-accent': dark ? '#63DCB8' : '#087F63',
+          '--auth-muted': dark ? '#ADC1D9' : '#506780',
+          '--auth-border': dark ? '#37516F' : '#D5E1EF',
+          '--auth-card': dark ? '#17273B' : '#fff',
+          '--auth-track': dark ? '#0F2035' : '#EDF4FA',
+          position: 'relative',
+          height: '100%',
+          overflowY: 'auto',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          boxSizing: 'border-box',
+          px: 2,
+          pt:
+            mode === 'register'
+              ? 'clamp(10px, 2.5vh, 18px)'
+              : 'clamp(12px, 4.8vh, 30px)',
+          pb: 'clamp(8px, 2.6vh, 18px)',
+          '@media (max-height: 540px)': { pt: 1.25, pb: 1, px: 1.5 },
+          '@media (max-width: 390px)': { px: 1 },
+          '& .MuiFormControl-root': { minWidth: 0 },
+          color: dark ? '#F2FAF7' : '#122945',
+          background: dark
+            ? 'radial-gradient(ellipse at 16% 0%, #183E69, transparent 60%), #0D1A2B'
+            : 'radial-gradient(ellipse at 16% 0%, #C8E4FF, transparent 62%), linear-gradient(145deg, #F5FAFF, #E3F6F4)',
+          '& .MuiButton-root': {
+            textTransform: 'none',
+            fontWeight: 600,
+            borderRadius: '10px',
+          },
+          '& .MuiButton-text:not(.Mui-disabled)': {
+            color: 'var(--auth-accent)',
+          },
+          '& .MuiOutlinedInput-root': {
+            height: 44,
+            borderRadius: '10px',
+            fontSize: 14,
+            color: 'inherit',
+            '&:not(.Mui-error) fieldset': { borderColor: 'var(--auth-border)' },
+            '&:not(.Mui-error):hover fieldset': {
+              borderColor: 'var(--auth-muted)',
+            },
+            '&.Mui-focused:not(.Mui-error)': {
+              boxShadow: '0 0 0 3px rgba(17, 168, 123, 0.13)',
+              '& fieldset': {
+                borderColor: 'var(--auth-accent)',
+                borderWidth: 1,
+              },
+            },
+          },
+          '& .MuiInputBase-input::placeholder': {
+            opacity: 0.85,
+            color: 'var(--auth-muted)',
+          },
+          '& .MuiFormHelperText-root': { mx: 0 },
+          '& .MuiAlert-message': { overflowWrap: 'anywhere' },
+          '& .MuiCheckbox-root.Mui-checked': { color: 'var(--auth-accent)' },
+          '& label:not(.MuiFormControlLabel-root)': {
+            fontSize: 13,
+            lineHeight: '20px',
+            fontWeight: 600,
+          },
+        }
+      }}
     >
       <Tooltip title="关闭">
         <IconButton
           size="small"
           aria-label="关闭"
-          onClick={closeAuthWindow}
           data-tauri-drag-region="false"
+          onClick={() => {
+            if (isTauriRuntime()) void getCurrentWindow().close()
+          }}
           sx={{
             position: 'absolute',
-            top: 10,
+            top: 9,
             right: 10,
+            zIndex: 1,
             width: 30,
             height: 30,
-            borderRadius: 1,
-            color: 'text.secondary',
-            '&:hover': {
-              bgcolor: '#fee2e2',
-              color: '#dc2626',
-            },
+            borderRadius: '8px',
+            color: 'var(--auth-muted)',
+            '&:hover': { bgcolor: '#FDE8E8', color: '#C52E36' },
           }}
         >
           <CloseRounded fontSize="small" />
         </IconButton>
       </Tooltip>
       <Box
-        ref={authContentRef}
         sx={{
-          width: 'min(460px, 100%)',
-          p: { xs: 1, sm: 2 },
+          width: 'min(408px, 100%)',
+          my: 'auto',
+          minHeight: 0,
+          maxHeight: '100%',
+          display: 'flex',
+          flexDirection: 'column',
+          '& > *': { flexShrink: 0 },
+          '& > form': { flexShrink: 1 },
         }}
       >
-        <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center' }}>
+        <Stack
+          direction="row"
+          spacing={1.35}
+          data-tauri-drag-region="true"
+          sx={{
+            alignItems: 'center',
+            justifyContent: 'center',
+            mb: 'clamp(10px, 3vh, 22px)',
+            px: 4,
+            '@media (max-height: 585px)': {
+              mb: 1.25,
+              '& img': { width: 32, height: 32 },
+              '& h1': { fontSize: 21 },
+            },
+          }}
+        >
           <Box
             component="img"
             src={brandLogo}
             alt=""
+            draggable={false}
             sx={{
-              width: 48,
-              height: 48,
-              borderRadius: 1,
-              objectFit: 'cover',
-              boxShadow: '0 12px 28px rgba(21, 148, 102, 0.18)',
+              width: 40,
+              height: 40,
+              borderRadius: '11px',
+              boxShadow: '0 6px 14px #087F6324',
+              pointerEvents: 'none',
             }}
           />
-          <Box sx={{ minWidth: 0, py: 0.25 }}>
-            <Typography
+          <Typography
+            component="h1"
+            noWrap
+            data-tauri-drag-region="true"
+            sx={{
+              fontSize: 24,
+              fontWeight: 750,
+              lineHeight: 1.3,
+              letterSpacing: '-0.6px',
+            }}
+          >
+            {brandName}
+          </Typography>
+        </Stack>
+        <Stack
+          component="form"
+          noValidate
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (canSubmit) void submit()
+          }}
+          sx={{
+            minHeight: 0,
+            gap: mode === 'register' ? 1.1 : 1.75,
+            p: mode === 'register' ? '16px 22px' : '22px 26px 24px',
+            '& > *': { flexShrink: 0 },
+            '& > [data-auth-fields]': { flexShrink: 1 },
+            '@media (max-height: 560px), (max-width: 420px)': {
+              p: '16px 20px',
+              gap: 1.25,
+            },
+            '@media (max-height: 540px), (max-width: 370px)': {
+              p: '12px',
+              gap: 1,
+            },
+            border: '1px solid var(--auth-border)',
+            borderRadius: '20px',
+            bgcolor: 'var(--auth-card)',
+            boxShadow:
+              '0 14px 42px rgba(19, 56, 93, 0.07), 0 2px 6px rgba(19, 56, 93, 0.035)',
+          }}
+        >
+          {mode === 'forgot' ? (
+            <Box>
+              <Stack
+                direction="row"
+                sx={{ alignItems: 'center', justifyContent: 'space-between' }}
+              >
+                <Typography
+                  component="h2"
+                  sx={{ fontSize: 20, fontWeight: 700 }}
+                >
+                  找回密码
+                </Typography>
+                <Button size="small" onClick={() => changeMode('login')}>
+                  返回登录
+                </Button>
+              </Stack>
+              <Typography
+                sx={{
+                  color: 'var(--auth-muted)',
+                  mt: 0.75,
+                  fontSize: 13,
+                  '@media (max-height: 540px)': { display: 'none' },
+                }}
+              >
+                请输入注册邮箱，使用邮件中的验证码重置密码。
+              </Typography>
+            </Box>
+          ) : authSettings.registerEnabled ? (
+            <Tabs
+              aria-label="账户操作"
+              value={mode}
+              onChange={(_, value: LoginMode) => changeMode(value)}
+              variant="fullWidth"
               sx={{
-                fontSize: 22,
-                fontWeight: 900,
-                lineHeight: 1.18,
-                letterSpacing: 0,
-                overflow: 'visible',
+                minHeight: 42,
+                p: '4px',
+                boxSizing: 'border-box',
+                borderRadius: '11px',
+                bgcolor: 'var(--auth-track)',
+                '& .MuiTabs-indicator': { display: 'none' },
+                '& .MuiTab-root': {
+                  minHeight: 34,
+                  py: 0.5,
+                  fontSize: 14,
+                  fontWeight: 600,
+                  borderRadius: '8px',
+                  color: 'var(--auth-muted)',
+                  '&.Mui-selected': {
+                    bgcolor: 'var(--auth-card)',
+                    color: 'var(--auth-accent)',
+                    boxShadow: '0 1px 4px #0D493821',
+                  },
+                },
               }}
             >
-              {brandName}
-            </Typography>
-          </Box>
-        </Stack>
-
-        <Typography variant="h5" sx={{ mt: 3, fontWeight: 900 }}>
-          {modeTitle}
-        </Typography>
-        <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-          {modeSubtitle}
-        </Typography>
-
-        <Tabs
-          value={mode}
-          onChange={(_, value) => {
-            setMode(value as LoginMode)
-            setError('')
-            setSuccess('')
-            setEmailCode('')
-            setVerificationSent(false)
-            setCaptchaToken('')
-            setCaptchaResetKey((current) => current + 1)
-          }}
-          variant="fullWidth"
-          sx={{ mt: 2 }}
-        >
-          <Tab value="login" label="登录" />
-          <Tab
-            value="register"
-            label="注册"
-            disabled={!authSettings.registerEnabled}
-          />
-          <Tab
-            value="forgot"
-            label="找回密码"
-            disabled={!authSettings.forgotEnabled}
-          />
-        </Tabs>
-
-        <Stack spacing={1.5} sx={{ mt: 2 }}>
-          {error && <Alert severity="error">{error}</Alert>}
-          {success && <Alert severity="success">{success}</Alert>}
-          {!authSettings.registerEnabled && (
-            <Alert severity="info">注册入口当前由云端关闭</Alert>
-          )}
-          {!authSettings.forgotEnabled && (
-            <Alert severity="info">找回密码当前由云端关闭</Alert>
-          )}
-          {usesRegisterEmailSuffixSelect ? (
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
-              <TextField
-                label="邮箱账号"
-                value={registerEmailLocal}
-                onChange={(event) => setRegisterEmailLocal(event.target.value)}
-                autoComplete="email"
-                error={Boolean(emailValidationMessage)}
-                helperText={emailValidationMessage || undefined}
-                fullWidth
-              />
-              <TextField
-                select
-                label="邮箱后缀"
-                value={registerEmailSuffixValue}
-                onChange={(event) => setRegisterEmailSuffix(event.target.value)}
-                sx={{ minWidth: { xs: '100%', sm: 172 } }}
-              >
-                {registerEmailSuffixOptions.map((suffix) => (
-                  <MenuItem value={suffix} key={suffix}>
-                    @{suffix}
-                  </MenuItem>
-                ))}
-              </TextField>
-            </Stack>
+              <Tab value="login" label="登录" />
+              <Tab value="register" label="注册" />
+            </Tabs>
           ) : (
-            <TextField
-              label="邮箱"
-              value={email}
-              onChange={(event) => setEmail(event.target.value)}
-              autoComplete="email"
-              error={Boolean(emailValidationMessage)}
-              helperText={emailValidationMessage || undefined}
-              fullWidth
-            />
+            <Typography component="h2" sx={{ fontSize: 20, fontWeight: 700 }}>
+              登录账号
+            </Typography>
           )}
-          <TextField
-            label={passwordLabel}
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            type={showPassword ? 'text' : 'password'}
-            autoComplete={
-              mode === 'login' ? 'current-password' : 'new-password'
-            }
-            error={Boolean(passwordValidationMessage)}
-            helperText={passwordValidationMessage || undefined}
-            fullWidth
-          />
-          {mode === 'login' && (
-            <Stack
-              direction="row"
-              spacing={1}
-              sx={{ alignItems: 'center', justifyContent: 'space-between' }}
-            >
-              <FormControlLabel
-                control={
-                  <Checkbox
-                    size="small"
-                    checked={rememberPassword}
-                    disabled={loadingRemembered || submitting || refreshing}
-                    onChange={(event) => {
-                      const checked = event.target.checked
-                      setRememberPassword(checked)
-                      if (!checked) clearRememberedLogin()
+          <Stack
+            ref={fieldsRef}
+            data-auth-fields=""
+            sx={{
+              minHeight: 0,
+              overflowY: 'auto',
+              overscrollBehavior: 'contain',
+              mx: '-10px',
+              px: '10px',
+              py: '4px',
+              scrollPaddingBlock: '6px',
+              gap: mode === 'login' ? 1.8 : 1,
+              '& > *': { flexShrink: 0 },
+              '@media (max-height: 585px)': {
+                '& .MuiOutlinedInput-root, & .auth-code-button': { height: 40 },
+              },
+              '@media (max-height: 540px)': {
+                gap: 1,
+                '& .MuiOutlinedInput-root, & .auth-code-button': { height: 36 },
+              },
+              '&::-webkit-scrollbar': { width: '5px' },
+              '&::-webkit-scrollbar-thumb': { background: 'var(--auth-muted)' },
+            }}
+          >
+            {mode === 'login' && welcome && welcome !== '欢迎使用' && (
+              <Typography
+                sx={{
+                  fontSize: 13,
+                  color: 'var(--auth-muted)',
+                  overflowWrap: 'anywhere',
+                }}
+              >
+                {welcome}
+              </Typography>
+            )}
+            {error && <Alert severity="error">{error}</Alert>}
+            {success && <Alert severity="success">{success}</Alert>}
+            {modeDisabled && (
+              <Alert
+                severity="info"
+                action={
+                  <Button size="small" onClick={() => changeMode('login')}>
+                    返回登录
+                  </Button>
+                }
+              >
+                {mode === 'register' ? '暂未开放注册' : '暂时无法重置密码'}
+              </Alert>
+            )}
+            <Stack spacing={0.75}>
+              <label htmlFor="auth-email">邮箱地址</label>
+              {usesRegisterEmailSuffixSelect ? (
+                <Stack direction="row" spacing={1}>
+                  <TextField
+                    id="auth-email"
+                    placeholder="邮箱前缀"
+                    value={registerEmailLocal}
+                    onChange={(event) =>
+                      setRegisterEmailLocal(event.target.value)
+                    }
+                    autoComplete="email"
+                    error={Boolean(emailValidationMessage)}
+                    helperText={emailValidationMessage || undefined}
+                    fullWidth
+                  />
+                  <TextField
+                    select
+                    value={registerEmailSuffixValue}
+                    onChange={(event) =>
+                      setRegisterEmailSuffix(event.target.value)
+                    }
+                    slotProps={{
+                      select: {
+                        SelectDisplayProps: { 'aria-label': '邮箱后缀' },
+                      },
                     }}
-                  />
-                }
-                label="记住密码"
-              />
-              <FormControlLabel
-                control={
-                  <Checkbox
-                    size="small"
-                    checked={showPassword}
-                    onChange={(event) => setShowPassword(event.target.checked)}
-                  />
-                }
-                label="显示密码"
-              />
+                    sx={{
+                      width: '45%',
+                      flexShrink: 0,
+                      minWidth: 'min(146px, 56%)',
+                    }}
+                  >
+                    {registerEmailSuffixOptions.map((suffix) => (
+                      <MenuItem value={suffix} key={suffix}>
+                        @{suffix}
+                      </MenuItem>
+                    ))}
+                  </TextField>
+                </Stack>
+              ) : (
+                <TextField
+                  id="auth-email"
+                  type="email"
+                  placeholder="请输入邮箱地址"
+                  value={email}
+                  onChange={(event) => {
+                    loginEditedRef.current = true
+                    setEmail(event.target.value)
+                  }}
+                  autoComplete="email"
+                  error={Boolean(emailValidationMessage)}
+                  helperText={emailValidationMessage || undefined}
+                  fullWidth
+                />
+              )}
             </Stack>
-          )}
-          {mode === 'register' && (
-            <TextField
-              label={authSettings.inviteRequired ? '邀请码' : '邀请码（选填）'}
-              value={inviteCode}
-              onChange={(event) => setInviteCode(event.target.value)}
-              required={authSettings.inviteRequired}
-              fullWidth
-            />
-          )}
-          {captchaVisible && (
-            <CaptchaControl
-              settings={authSettings}
-              resetKey={captchaResetKey}
-              onTokenChange={setCaptchaToken}
-              onError={setError}
-            />
-          )}
-          {needsEmailCode && (
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
+            <Stack spacing={0.75}>
+              <label htmlFor="auth-password">{passwordLabel}</label>
               <TextField
-                label="邮箱验证码"
-                value={emailCode}
-                onChange={(event) => setEmailCode(event.target.value)}
-                autoComplete="one-time-code"
-                error={Boolean(emailCodeValidationMessage)}
-                helperText={emailCodeValidationMessage || undefined}
+                id="auth-password"
+                placeholder={mode === 'login' ? '请输入密码' : '至少 8 位'}
+                value={password}
+                onChange={(event) => {
+                  loginEditedRef.current = true
+                  setPassword(event.target.value)
+                }}
+                type={showPassword ? 'text' : 'password'}
+                autoComplete={
+                  mode === 'login' ? 'current-password' : 'new-password'
+                }
+                error={Boolean(passwordValidationMessage)}
+                helperText={passwordValidationMessage || undefined}
                 slotProps={{
-                  htmlInput: {
-                    inputMode: 'numeric',
-                    maxLength: 6,
+                  input: {
+                    endAdornment: (
+                      <IconButton
+                        size="small"
+                        edge="end"
+                        aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                        aria-pressed={showPassword}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => setShowPassword((show) => !show)}
+                        sx={{ color: 'var(--auth-muted)' }}
+                      >
+                        <svg
+                          aria-hidden="true"
+                          width="19"
+                          height="19"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d="M2 12S5 5 12 5s10 7 10 7-3 7-10 7S2 12 2 12Z" />
+                          <circle cx="12" cy="12" r="3" />
+                          {showPassword && <path d="M3 3l18 18" />}
+                        </svg>
+                      </IconButton>
+                    ),
                   },
                 }}
-                required
                 fullWidth
               />
-              <Button
-                variant="outlined"
-                startIcon={
-                  sendingCode ? (
-                    <CircularProgress size={16} />
-                  ) : (
-                    <EmailRounded />
-                  )
-                }
-                disabled={
-                  !normalizedEmail ||
-                  Boolean(emailValidationMessage) ||
-                  sendingCode ||
-                  submitting ||
-                  refreshing ||
-                  (captchaRequiredForCode &&
-                    (!captchaToken || !getCaptchaSiteKey(authSettings)))
-                }
-                onClick={() => void sendVerificationCode()}
-                sx={{
-                  minWidth: { xs: '100%', sm: 122 },
-                  height: 56,
-                  flexShrink: 0,
-                }}
-              >
-                {verificationSent ? '重新发送' : '发送验证码'}
-              </Button>
             </Stack>
-          )}
-          <Box sx={{ display: 'grid', pt: 1 }}>
-            <XboardActionButton
-              size="large"
-              startIcon={
-                submitting || refreshing ? (
-                  <CircularProgress color="inherit" size={18} />
-                ) : mode === 'forgot' ? (
-                  <EmailRounded />
-                ) : (
-                  <LoginRounded />
-                )
-              }
-              disabled={!canSubmit}
-              onClick={() => void submit()}
-            >
-              {submitLabel}
-            </XboardActionButton>
-          </Box>
+            {mode === 'login' && (
+              <Stack
+                direction="row"
+                sx={{ alignItems: 'center', justifyContent: 'space-between' }}
+              >
+                <FormControlLabel
+                  sx={{
+                    ml: '-6px',
+                    mr: 0,
+                    '& .MuiTypography-root': { fontSize: 13 },
+                  }}
+                  control={
+                    <Checkbox
+                      size="small"
+                      sx={{ p: '6px', color: 'var(--auth-muted)' }}
+                      checked={rememberPassword}
+                      disabled={
+                        !canRemember ||
+                        loadingRemembered ||
+                        submitting ||
+                        refreshing
+                      }
+                      onChange={(event) => {
+                        const checked = event.target.checked
+                        setRememberPassword(checked)
+                        if (!checked) {
+                          void clearRememberedLogin().catch(() => {
+                            setRememberPassword(true)
+                            showNotice.error('无法移除系统保存的密码，请重试。')
+                          })
+                        }
+                      }}
+                    />
+                  }
+                  label="记住密码"
+                />
+                {authSettings.forgotEnabled && (
+                  <Button
+                    size="small"
+                    onClick={() => changeMode('forgot')}
+                    sx={{ mr: '-5px' }}
+                  >
+                    忘记密码？
+                  </Button>
+                )}
+              </Stack>
+            )}
+            {mode === 'register' && (
+              <Stack spacing={0.75}>
+                <label htmlFor="auth-invite">
+                  {authSettings.inviteRequired ? '邀请码' : '邀请码（选填）'}
+                </label>
+                <TextField
+                  id="auth-invite"
+                  placeholder={
+                    authSettings.inviteRequired
+                      ? '请输入邀请码'
+                      : '没有邀请码可留空'
+                  }
+                  value={inviteCode}
+                  onChange={(event) => setInviteCode(event.target.value)}
+                  required={authSettings.inviteRequired}
+                  fullWidth
+                />
+              </Stack>
+            )}
+            {captchaVisible && (
+              <CaptchaControl
+                settings={authSettings}
+                resetKey={captchaResetKey}
+                onTokenChange={setCaptchaToken}
+                onError={setError}
+              />
+            )}
+            {needsEmailCode && (
+              <Stack spacing={0.75}>
+                <label htmlFor="auth-code">邮箱验证码</label>
+                <Stack direction="row" spacing={1}>
+                  <TextField
+                    id="auth-code"
+                    placeholder="6 位数字"
+                    value={emailCode}
+                    onChange={(event) => setEmailCode(event.target.value)}
+                    autoComplete="one-time-code"
+                    error={Boolean(emailCodeValidationMessage)}
+                    helperText={emailCodeValidationMessage || undefined}
+                    slotProps={{
+                      htmlInput: { inputMode: 'numeric', maxLength: 6 },
+                    }}
+                    required
+                    fullWidth
+                  />
+                  <Button
+                    variant="outlined"
+                    className="auth-code-button"
+                    startIcon={
+                      sendingCode ? (
+                        <CircularProgress color="inherit" size={16} />
+                      ) : (
+                        <EmailRounded />
+                      )
+                    }
+                    disabled={
+                      !normalizedEmail ||
+                      Boolean(emailValidationMessage) ||
+                      sendingCode ||
+                      submitting ||
+                      refreshing ||
+                      (captchaRequiredForCode &&
+                        (!captchaToken || !getCaptchaSiteKey(authSettings)))
+                    }
+                    onClick={() => void sendVerificationCode()}
+                    sx={{
+                      minWidth: 126,
+                      height: 44,
+                      '@media (max-width: 360px)': {
+                        minWidth: 103,
+                        px: 1,
+                        '& .MuiButton-startIcon': { display: 'none' },
+                      },
+                      flexShrink: 0,
+                      '&:not(.Mui-disabled)': {
+                        color: 'var(--auth-accent)',
+                        borderColor: 'var(--auth-accent)',
+                      },
+                    }}
+                  >
+                    {verificationSent ? '重新发送' : '发送验证码'}
+                  </Button>
+                </Stack>
+              </Stack>
+            )}
+          </Stack>
+          <XboardActionButton
+            type="submit"
+            size="large"
+            fullWidth
+            startIcon={
+              submitting || refreshing ? (
+                <CircularProgress color="inherit" size={18} />
+              ) : undefined
+            }
+            disabled={!canSubmit}
+            sx={{
+              minHeight: 'clamp(40px, 8vh, 46px)',
+              fontSize: 15,
+              bgcolor: '#087F63',
+              color: '#fff',
+              boxShadow: '0 4px 12px #087F6326',
+              '&:hover': { bgcolor: '#076C55' },
+              '&.Mui-disabled': {
+                bgcolor: 'var(--auth-track)',
+                color: 'var(--auth-muted)',
+              },
+            }}
+          >
+            {submitLabel}
+          </XboardActionButton>
+        </Stack>
+        <Box
+          sx={{
+            display: 'flex',
+            justifyContent: 'center',
+            mt: 'clamp(4px, 1.6vh, 14px)',
+          }}
+        >
           <Button
             variant="text"
             size="small"
             startIcon={<WifiOffRounded fontSize="small" />}
             onClick={enterOfflineMode}
-            sx={{ alignSelf: 'center', color: 'text.secondary' }}
+            sx={{
+              '&.MuiButton-root.MuiButton-text': {
+                color: 'var(--auth-muted)',
+                fontWeight: 500,
+              },
+            }}
           >
-            无法登录？进入离线模式（使用本地订阅）
+            使用本地订阅（离线模式）
           </Button>
-        </Stack>
+        </Box>
       </Box>
     </Box>
   )
@@ -1303,7 +1543,7 @@ const OfflineConnectPanel = () => {
     >
       <Stack spacing={2}>
         <Alert severity="info">
-          离线模式不校验账号权益，直接使用本地已导入的订阅配置。请先在「订阅」页导入并启用订阅，再在「代理」页选择节点；登录成功后会自动恢复账号订阅模式。
+          离线模式使用本地订阅。请先在「管理订阅」中导入并启用订阅，再到「选择节点」切换线路。登录后会自动恢复账户订阅。
         </Alert>
 
         <Grid container spacing={1.5}>
@@ -1344,21 +1584,7 @@ const OfflineConnectPanel = () => {
 }
 
 const ConnectPage = () => {
-  const navigate = useNavigate()
-  const {
-    session,
-    userInfo,
-    subscribeInfo,
-    servers,
-    booting,
-    connection,
-    accountHydrated,
-    offlineMode,
-  } = useXboard()
-
-  const used = Number(subscribeInfo?.u ?? 0) + Number(subscribeInfo?.d ?? 0)
-  const total = Number(subscribeInfo?.transfer_enable ?? 0)
-  const hasServers = servers.length > 0
+  const { session, booting, offlineMode } = useXboard()
 
   if (booting) {
     return (
@@ -1387,115 +1613,7 @@ const ConnectPage = () => {
 
   if (!session) return offlineMode ? <OfflineConnectPanel /> : <AuthPanel />
 
-  return (
-    <XboardPage title="系统-网卡双代理" subtitle="真全局">
-      <Stack spacing={2}>
-        {connection.status === 'error' && connection.message && (
-          <Alert severity="error">{connection.message}</Alert>
-        )}
-        {/* 远程账号信息未落地前不显示"无节点"告警，避免启动时误报 */}
-        {accountHydrated && !hasServers && (
-          <Alert
-            severity="warning"
-            action={
-              <Button
-                color="inherit"
-                size="small"
-                onClick={() => navigate('/plans')}
-              >
-                套餐
-              </Button>
-            }
-          >
-            当前账户暂无可用节点，连接前需要开通或续费套餐。
-          </Alert>
-        )}
-
-        <Grid container spacing={1.5}>
-          <Grid size={{ xs: 12, md: 6 }}>
-            <EnhancedCard
-              title="网络设置"
-              icon={<DnsOutlined />}
-              iconColor="primary"
-            >
-              <ProxyTunCard />
-            </EnhancedCard>
-          </Grid>
-          <Grid size={{ xs: 12, md: 6 }}>
-            <EnhancedCard
-              title="代理模式"
-              icon={<RouterOutlined />}
-              iconColor="info"
-            >
-              <ClashModeCard showCurrentNodeSelector />
-            </EnhancedCard>
-          </Grid>
-        </Grid>
-
-        <Grid container spacing={1.5}>
-          <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-            <XboardMetric label="已用流量" value={formatBytes(used)} />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-            <XboardMetric label="总流量" value={formatBytes(total)} />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-            <XboardMetric
-              label="到期时间"
-              value={formatDateTime(subscribeInfo?.expired_at)}
-            />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-            <XboardMetric label="可用节点" value={servers.length} />
-          </Grid>
-        </Grid>
-
-        <XboardPanel
-          title="账户摘要"
-          action={
-            <XboardStatusChip
-              status={
-                subscribeInfo?.expired_at
-                  ? 'success'
-                  : accountHydrated
-                    ? 'warning'
-                    : 'default'
-              }
-              label={
-                subscribeInfo?.expired_at
-                  ? '权益有效'
-                  : accountHydrated
-                    ? '待开通'
-                    : '同步中'
-              }
-            />
-          }
-          sx={{ p: 2.25 }}
-        >
-          <Stack spacing={1.5}>
-            <Box sx={{ minWidth: 0 }}>
-              <Typography
-                sx={{
-                  maxWidth: '100%',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  fontWeight: 900,
-                }}
-              >
-                {userInfo?.email ?? session.email ?? '已登录账户'}
-              </Typography>
-              <Typography variant="body2" color="text.secondary">
-                {subscribeInfo?.plan?.name ??
-                  (accountHydrated ? '未开通套餐' : '账号信息同步中…')}
-              </Typography>
-            </Box>
-            <XboardTrafficBar used={used} total={total} />
-          </Stack>
-        </XboardPanel>
-      </Stack>
-    </XboardPage>
-  )
+  return <HomeDashboard />
 }
 
 export default ConnectPage

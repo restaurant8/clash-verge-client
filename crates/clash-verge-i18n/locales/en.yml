@@ -26,11 +26,6 @@ notifications:
   appHidden:
     title: Application Hidden
     body: MuaCloud is running in the background.
-  updateReady:
-    title: MuaCloud Update
-    body: A new version (v{version}) has been downloaded and is ready to install.
-    installNow: Install Now
-    later: Later
 service:
   adminInstallPrompt: Installing the MuaCloud service requires administrator privileges.
   adminUninstallPrompt: Uninstalling the MuaCloud service requires administrator privileges.

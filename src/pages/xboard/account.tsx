@@ -1,37 +1,46 @@
 import {
-  AccountBalanceWalletRounded,
+  DataUsageRounded,
   CurrencyExchangeRounded,
   GroupsRounded,
   LogoutRounded,
   NotificationsRounded,
   OpenInNewRounded,
-  RefreshRounded,
   SmartToyRounded,
   VpnKeyRounded,
 } from '@mui/icons-material'
 import {
   Alert,
+  alpha,
+  Avatar,
   Box,
   Button,
   CircularProgress,
-  Grid,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  Divider,
   Stack,
   Switch,
   Typography,
 } from '@mui/material'
+import { useQuery } from '@tanstack/react-query'
 import { useLockFn } from 'ahooks'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { XboardPage } from '@/components/xboard/xboard-page'
-import {
-  XboardEmpty,
-  XboardMetric,
-  XboardPanel,
-} from '@/components/xboard/xboard-primitives'
+import { XboardEmpty, XboardPanel } from '@/components/xboard/xboard-primitives'
 import { useXboard } from '@/providers/xboard-context'
 import { openWebUrl } from '@/services/cmds'
-import { formatBytes, formatDateTime } from '@/services/xboard/format'
+import {
+  formatBytes,
+  formatDateTime,
+  formatCurrency,
+} from '@/services/xboard/format'
 import type { XboardRecord } from '@/services/xboard/types'
+
+import { RefreshButton } from './commerce'
+import { CommissionHistory, InviteShare } from './invite'
 
 const asRecord = (value: unknown): XboardRecord =>
   value && typeof value === 'object' ? (value as XboardRecord) : {}
@@ -56,13 +65,6 @@ const normalizeUrl = (value: unknown) => {
   return text
 }
 
-const formatAccountMoney = (value: unknown, currency = 'CNY') =>
-  new Intl.NumberFormat('zh-CN', {
-    style: 'currency',
-    currency,
-    maximumFractionDigits: 2,
-  }).format(numberValue(value) / 100)
-
 const AccountPage = () => {
   const {
     session,
@@ -70,10 +72,12 @@ const AccountPage = () => {
     subscribeInfo,
     client,
     remote,
+    appConfig,
     refreshAccount,
     logout,
     accountHydrated,
   } = useXboard()
+  const [confirm, setConfirm] = useState<'transfer' | 'reset' | null>(null)
   const [message, setMessage] = useState('')
   const [messageType, setMessageType] = useState<'success' | 'error' | 'info'>(
     'info',
@@ -86,7 +90,21 @@ const AccountPage = () => {
     'remind_expire' | 'remind_traffic' | null
   >(null)
   const [commConfig, setCommConfig] = useState<XboardRecord>({})
-  const [inviteInfo, setInviteInfo] = useState<XboardRecord>({})
+  const features = appConfig?.features ?? remote.bootstrap?.features ?? {}
+  const inviteEnabled = ![false, 0, '0', 'false'].includes(
+    features.enable_invite_system,
+  )
+  const commissionEnabled = ![false, 0, '0', 'false'].includes(
+    features.enable_commission_system,
+  )
+  const invite = useQuery({
+    queryKey: ['account-invite', session?.loggedInAt],
+    queryFn: () => client.inviteInfo(session!.authData),
+    enabled: Boolean(session) && (inviteEnabled || commissionEnabled),
+    gcTime: 0,
+    retry: false,
+  })
+  const inviteInfo = asRecord(invite.data)
   const [telegramBot, setTelegramBot] = useState<XboardRecord>({})
   const [reminderOverrides, setReminderOverrides] = useState<
     Partial<Record<'remind_expire' | 'remind_traffic', boolean>>
@@ -97,13 +115,11 @@ const AccountPage = () => {
       if (!session) return
       setLoadingExtras(true)
       try {
-        const [commPayload, invitePayload, botPayload] = await Promise.all([
+        const [commPayload, botPayload] = await Promise.all([
           client.userCommConfig(session.authData).catch(() => ({})),
-          client.inviteInfo(session.authData).catch(() => ({})),
           client.telegramBotInfo(session.authData).catch(() => ({})),
         ])
         setCommConfig(asRecord(commPayload))
-        setInviteInfo(asRecord(invitePayload))
         setTelegramBot(asRecord(botPayload))
       } finally {
         setLoadingExtras(false)
@@ -123,9 +139,7 @@ const AccountPage = () => {
       await client.resetSecurity(session.authData)
       await refreshAccount()
       setMessageType('success')
-      setMessage(
-        '订阅安全已重置，本地订阅 token 已刷新。请重新连接以热更新配置。',
-      )
+      setMessage('订阅已重置，请重新连接。其他设备需要重新导入订阅。')
     } catch (error) {
       setMessageType('error')
       setMessage(error instanceof Error ? error.message : '重置订阅失败')
@@ -137,7 +151,11 @@ const AccountPage = () => {
   const refreshAccountInfo = useLockFn(async () => {
     setRefreshingAccount(true)
     try {
-      await Promise.all([refreshAccount(), loadAccountExtras()])
+      await Promise.all([
+        refreshAccount(),
+        loadAccountExtras(),
+        (inviteEnabled || commissionEnabled) && invite.refetch(),
+      ])
     } finally {
       setRefreshingAccount(false)
     }
@@ -176,6 +194,7 @@ const AccountPage = () => {
   )
 
   const inviteStat = Array.isArray(inviteInfo.stat) ? inviteInfo.stat : []
+  const rate = inviteInfo.commission_rate ?? inviteStat[3]
   const currency = String(commConfig.currency || 'CNY')
   const balance = numberValue(userInfo?.balance)
   const commissionBalance = numberValue(
@@ -195,7 +214,11 @@ const AccountPage = () => {
         session.authData,
         Math.trunc(commissionBalance),
       )
-      await Promise.all([refreshAccount(), loadAccountExtras()])
+      await Promise.all([
+        refreshAccount(),
+        loadAccountExtras(),
+        (inviteEnabled || commissionEnabled) && invite.refetch(),
+      ])
       setMessageType('success')
       setMessage('返利已转换到余额')
     } catch (error) {
@@ -232,234 +255,399 @@ const AccountPage = () => {
     )
   }
 
-  const used = Number(subscribeInfo?.u ?? 0) + Number(subscribeInfo?.d ?? 0)
+  const email = String(userInfo?.email || session.email || '我的账户')
+  const used = numberValue(subscribeInfo?.u) + numberValue(subscribeInfo?.d)
+  const plan = subscribeInfo?.plan?.name
+  const expires = subscribeInfo?.expired_at
+  const planStatus = plan
+    ? [
+        plan,
+        expires === undefined
+          ? ''
+          : Number(expires) > 0
+            ? `到期时间 ${formatDateTime(expires)}`
+            : '不限期',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : accountHydrated
+      ? '暂未开通套餐'
+      : '正在同步套餐…'
+  const working =
+    transferring ||
+    refreshingAccount ||
+    resettingSecurity ||
+    Boolean(savingReminder)
+  const money = (value: unknown) => formatCurrency(value, currency)
+  const profileStats: {
+    label: string
+    value: string
+    canTransfer?: boolean
+  }[] = [
+    {
+      label: '已用流量',
+      value: accountHydrated || subscribeInfo ? formatBytes(used) : '—',
+    },
+    {
+      label: '账户余额',
+      value: accountHydrated || userInfo ? money(balance) : '—',
+    },
+    ...(commissionEnabled
+      ? [
+          {
+            label: '可用返利',
+            canTransfer: true,
+            value:
+              userInfo?.commission_balance != null || inviteStat[4] != null
+                ? money(commissionBalance)
+                : '—',
+          },
+        ]
+      : []),
+  ]
+  const inviteStats = [
+    ['已邀请', `${numberValue(inviteStat[0])} 人`],
+    ['累计返利', money(inviteStat[1])],
+    ['确认中', money(inviteStat[2])],
+    ...(rate != null ? [['返利比例', `${numberValue(rate)}%`]] : []),
+  ]
+  const reminders = [
+    {
+      key: 'remind_expire',
+      label: '套餐到期邮件提醒',
+      checked: expireReminder,
+      Icon: NotificationsRounded,
+    },
+    {
+      key: 'remind_traffic',
+      label: '流量不足邮件提醒',
+      checked: trafficReminder,
+      Icon: DataUsageRounded,
+    },
+  ] as const
 
   return (
     <XboardPage
       title="我的账户"
-      subtitle="账号、订阅和安全状态会随云端实时同步。"
+      subtitle={
+        inviteEnabled
+          ? '查看套餐和余额，管理邀请与邮件提醒。'
+          : '查看套餐和余额，管理邮件提醒和订阅安全。'
+      }
       action={
-        <Stack direction="row" spacing={1}>
-          <Button
-            variant="outlined"
-            startIcon={
-              refreshingAccount || loadingExtras ? (
-                <CircularProgress color="inherit" size={16} />
-              ) : (
-                <RefreshRounded />
-              )
-            }
-            disabled={refreshingAccount || loadingExtras}
-            onClick={() => void refreshAccountInfo()}
-          >
-            刷新
-          </Button>
-          <Button
-            color="error"
-            variant="outlined"
-            startIcon={<LogoutRounded />}
-            onClick={() => void logout()}
-          >
-            退出
-          </Button>
-        </Stack>
+        <RefreshButton
+          label="刷新账户"
+          busy={refreshingAccount || loadingExtras}
+          disabled={working}
+          onClick={() => void refreshAccountInfo()}
+        />
       }
     >
       <Stack spacing={2}>
-        {message && <Alert severity={messageType}>{message}</Alert>}
+        {message && (
+          <Alert
+            severity={messageType}
+            onClose={() => setMessage('')}
+            sx={{ position: 'sticky', top: 0, zIndex: 1 }}
+          >
+            {message}
+          </Alert>
+        )}
 
-        <Grid container spacing={1.5}>
-          <Grid size={{ xs: 12, md: 4 }}>
-            <XboardMetric
-              label="邮箱"
-              value={userInfo?.email ?? session.email ?? '-'}
-              valueSx={{
-                fontSize: 16,
-                lineHeight: 1.35,
-                overflowWrap: 'anywhere',
-              }}
-            />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6, md: 4 }}>
-            <XboardMetric
-              label="套餐"
-              value={
-                subscribeInfo?.plan?.name ??
-                (accountHydrated ? '未开通' : '同步中…')
-              }
-            />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6, md: 4 }}>
-            <XboardMetric label="已用流量" value={formatBytes(used)} />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6, md: 4 }}>
-            <XboardMetric
-              label="到期时间"
-              value={formatDateTime(subscribeInfo?.expired_at)}
-            />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6, md: 4 }}>
-            <XboardMetric
-              label="余额"
-              value={formatAccountMoney(balance, currency)}
-            />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6, md: 4 }}>
-            <XboardMetric
-              label="返利"
-              value={formatAccountMoney(commissionBalance, currency)}
-            />
-          </Grid>
-        </Grid>
-
-        <XboardPanel
-          title="返利"
-          action={
-            <Button
-              variant="outlined"
-              startIcon={
-                transferring ? (
-                  <CircularProgress color="inherit" size={16} />
-                ) : (
-                  <CurrencyExchangeRounded />
-                )
-              }
-              disabled={transferring || commissionBalance <= 0}
-              onClick={() => void transferRebate()}
+        <XboardPanel>
+          <Stack direction="row" spacing={1.75} sx={{ alignItems: 'center' }}>
+            <Avatar
+              aria-hidden="true"
+              sx={(theme) => ({
+                width: 48,
+                height: 48,
+                bgcolor: alpha(theme.palette.primary.main, 0.11),
+                color: 'primary.main',
+                fontWeight: 750,
+                fontSize: 22,
+              })}
             >
-              转换到余额
+              {Array.from(email)[0]?.toUpperCase()}
+            </Avatar>
+            <Box sx={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
+              <Typography
+                sx={{ fontSize: 18, fontWeight: 750, userSelect: 'text' }}
+              >
+                {email}
+              </Typography>
+              <Typography color="text.secondary" sx={{ mt: 0.4, fontSize: 13 }}>
+                {planStatus}
+              </Typography>
+            </Box>
+            <Button
+              size="small"
+              color="inherit"
+              startIcon={<LogoutRounded />}
+              onClick={() => void logout()}
+              sx={{
+                flexShrink: 0,
+                color: 'text.secondary',
+                '&:hover': { color: 'error.main' },
+              }}
+            >
+              退出登录
             </Button>
-          }
-        >
-          <Grid container spacing={1.5}>
-            <Grid size={{ xs: 12, sm: 4 }}>
-              <Typography variant="caption" color="text.secondary">
-                已邀请
-              </Typography>
-              <Typography sx={{ fontWeight: 800 }}>
-                {numberValue(inviteStat[0])} 人
-              </Typography>
-            </Grid>
-            <Grid size={{ xs: 12, sm: 4 }}>
-              <Typography variant="caption" color="text.secondary">
-                累计返利
-              </Typography>
-              <Typography sx={{ fontWeight: 800 }}>
-                {formatAccountMoney(inviteStat[1], currency)}
-              </Typography>
-            </Grid>
-            <Grid size={{ xs: 12, sm: 4 }}>
-              <Typography variant="caption" color="text.secondary">
-                确认中
-              </Typography>
-              <Typography sx={{ fontWeight: 800 }}>
-                {formatAccountMoney(inviteStat[2], currency)}
-              </Typography>
-            </Grid>
-          </Grid>
+          </Stack>
+          <Divider sx={{ my: 2 }} />
+          <Box
+            sx={{
+              display: 'grid',
+              gridTemplateColumns: commissionEnabled
+                ? '1fr 1fr 1.55fr'
+                : '1fr 1fr',
+            }}
+          >
+            {profileStats.map(({ label, value, canTransfer }, index) => (
+              <Stack
+                key={label}
+                direction="row"
+                spacing={1}
+                useFlexGap
+                sx={{
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  minWidth: 0,
+                  pl: index ? 2.25 : 0,
+                  pr: index === profileStats.length - 1 ? 0 : 1,
+                  borderLeft: index ? '1px solid' : 'none',
+                  borderColor: 'divider',
+                }}
+              >
+                <Box sx={{ minWidth: 0 }}>
+                  <Typography sx={{ fontSize: 13 }} color="text.secondary">
+                    {label}
+                  </Typography>
+                  <Typography
+                    sx={{
+                      mt: 0.3,
+                      fontSize: 18,
+                      fontWeight: 750,
+                      fontVariantNumeric: 'tabular-nums',
+                      overflowWrap: 'anywhere',
+                    }}
+                  >
+                    {value}
+                  </Typography>
+                </Box>
+                {canTransfer && (
+                  <Button
+                    variant="outlined"
+                    size="small"
+                    startIcon={
+                      transferring ? (
+                        <CircularProgress color="inherit" size={15} />
+                      ) : (
+                        <CurrencyExchangeRounded />
+                      )
+                    }
+                    disabled={working || commissionBalance <= 0}
+                    onClick={() => setConfirm('transfer')}
+                  >
+                    转换到余额
+                  </Button>
+                )}
+              </Stack>
+            ))}
+          </Box>
         </XboardPanel>
 
-        <XboardPanel title="Telegram">
-          <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
-            <Button
-              variant="outlined"
-              startIcon={<SmartToyRounded />}
-              endIcon={<OpenInNewRounded />}
-              disabled={!telegramBotUrl}
-              onClick={() => openUrl(telegramBotUrl)}
+        {(inviteEnabled || commissionEnabled) && (
+          <XboardPanel
+            title={
+              inviteEnabled
+                ? commissionEnabled
+                  ? '邀请返利'
+                  : '邀请好友'
+                : '返利'
+            }
+            action={
+              commissionEnabled && <CommissionHistory currency={currency} />
+            }
+          >
+            {invite.isPending ? (
+              <CircularProgress size={20} aria-label="正在加载邀请信息" />
+            ) : invite.isError ? (
+              <Alert
+                severity="error"
+                action={
+                  <Button onClick={() => void invite.refetch()}>重试</Button>
+                }
+              >
+                邀请信息加载失败
+              </Alert>
+            ) : (
+              <Stack spacing={1.75}>
+                {commissionEnabled && (
+                  <Box
+                    sx={{
+                      display: 'grid',
+                      gridTemplateColumns: `repeat(${inviteStats.length}, minmax(0,1fr))`,
+                      gap: 1,
+                    }}
+                  >
+                    {inviteStats.map(([label, value]) => (
+                      <Box key={label}>
+                        <Typography
+                          color="text.secondary"
+                          sx={{ fontSize: 13 }}
+                        >
+                          {label}
+                        </Typography>
+                        <Typography
+                          sx={{
+                            fontSize: 16,
+                            fontWeight: 700,
+                            mt: 0.25,
+                            fontVariantNumeric: 'tabular-nums',
+                            overflowWrap: 'anywhere',
+                          }}
+                        >
+                          {value}
+                        </Typography>
+                      </Box>
+                    ))}
+                  </Box>
+                )}
+                {inviteEnabled && (
+                  <InviteShare
+                    codes={inviteInfo.codes}
+                    refresh={invite.refetch}
+                  />
+                )}
+              </Stack>
+            )}
+          </XboardPanel>
+        )}
+
+        <XboardPanel title="通知与安全">
+          <Stack spacing={1.25} divider={<Divider />}>
+            {reminders.map(({ key, label, checked, Icon }) => (
+              <Stack
+                component="label"
+                key={key}
+                direction="row"
+                spacing={1.4}
+                sx={{
+                  alignItems: 'center',
+                  cursor: working ? 'default' : 'pointer',
+                }}
+              >
+                <Icon fontSize="small" color="action" />
+                <Typography variant="body2" sx={{ flex: 1 }}>
+                  {label}
+                </Typography>
+                {savingReminder === key && <CircularProgress size={16} />}
+                <Switch
+                  checked={checked}
+                  disabled={working}
+                  onChange={(event) =>
+                    void updateReminder(key, event.target.checked)
+                  }
+                />
+              </Stack>
+            ))}
+            <Stack
+              direction="row"
+              spacing={1.4}
+              sx={{ alignItems: 'center', pt: 0.5 }}
             >
-              Telegram 机器人
-            </Button>
-            <Button
-              variant="outlined"
-              startIcon={<GroupsRounded />}
-              endIcon={<OpenInNewRounded />}
-              disabled={!telegramGroupUrl}
-              onClick={() => openUrl(telegramGroupUrl)}
-            >
-              Telegram 群组
-            </Button>
+              <VpnKeyRounded color="action" fontSize="small" />
+              <Box sx={{ flex: 1 }}>
+                <Typography variant="body2">订阅安全</Typography>
+                <Typography variant="caption" color="text.secondary">
+                  如果订阅链接泄露，可以重置链接让旧链接失效。
+                </Typography>
+              </Box>
+              <Button
+                size="small"
+                color="warning"
+                variant="outlined"
+                disabled={working}
+                startIcon={
+                  resettingSecurity ? (
+                    <CircularProgress color="inherit" size={16} />
+                  ) : undefined
+                }
+                onClick={() => setConfirm('reset')}
+              >
+                重置订阅
+              </Button>
+            </Stack>
           </Stack>
         </XboardPanel>
 
-        <XboardPanel title="通知">
-          <Stack spacing={1}>
-            <Box
-              sx={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 2,
-              }}
-            >
-              <Stack
-                direction="row"
-                spacing={1.2}
-                sx={{ alignItems: 'center' }}
-              >
-                <NotificationsRounded color="action" />
-                <Typography>到期邮件提醒</Typography>
-              </Stack>
-              <Switch
-                checked={expireReminder}
-                disabled={savingReminder === 'remind_expire'}
-                onChange={(event) =>
-                  void updateReminder('remind_expire', event.target.checked)
-                }
-              />
-            </Box>
-            <Box
-              sx={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 2,
-              }}
-            >
-              <Stack
-                direction="row"
-                spacing={1.2}
-                sx={{ alignItems: 'center' }}
-              >
-                <AccountBalanceWalletRounded color="action" />
-                <Typography>流量邮件提醒</Typography>
-              </Stack>
-              <Switch
-                checked={trafficReminder}
-                disabled={savingReminder === 'remind_traffic'}
-                onChange={(event) =>
-                  void updateReminder('remind_traffic', event.target.checked)
-                }
-              />
-            </Box>
-          </Stack>
-        </XboardPanel>
-
-        <XboardPanel
-          title="订阅安全"
-          action={
-            <Button
-              color="warning"
-              variant="outlined"
-              startIcon={
-                resettingSecurity ? (
-                  <CircularProgress color="inherit" size={16} />
-                ) : (
-                  <VpnKeyRounded />
-                )
-              }
-              disabled={resettingSecurity}
-              onClick={() => void resetSecurity()}
-            >
-              重置订阅
-            </Button>
-          }
-        >
-          <Typography variant="body2" color="text.secondary">
-            重置订阅安全会更换订阅密钥。客户端会重新拉取订阅配置，连接前仍会校验套餐和可用节点。
-          </Typography>
-        </XboardPanel>
+        {(telegramBotUrl || telegramGroupUrl) && (
+          <XboardPanel>
+            <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+              <Typography variant="subtitle1" sx={{ flex: 1, fontWeight: 700 }}>
+                Telegram
+              </Typography>
+              {telegramBotUrl && (
+                <Button
+                  size="small"
+                  startIcon={<SmartToyRounded />}
+                  endIcon={<OpenInNewRounded />}
+                  onClick={() => openUrl(telegramBotUrl)}
+                >
+                  Telegram 机器人
+                </Button>
+              )}
+              {telegramGroupUrl && (
+                <Button
+                  size="small"
+                  startIcon={<GroupsRounded />}
+                  endIcon={<OpenInNewRounded />}
+                  onClick={() => openUrl(telegramGroupUrl)}
+                >
+                  Telegram 群组
+                </Button>
+              )}
+            </Stack>
+          </XboardPanel>
+        )}
       </Stack>
+      {confirm && (
+        <Dialog open fullWidth maxWidth="xs" onClose={() => setConfirm(null)}>
+          <DialogTitle>
+            {confirm === 'reset'
+              ? '重置订阅链接？'
+              : '把全部返利转到账户余额？'}
+          </DialogTitle>
+          <DialogContent>
+            <Typography variant="body2" color="text.secondary">
+              {confirm === 'reset'
+                ? '旧链接将失效。重置后请重新连接，其他设备需要重新导入订阅。'
+                : `将转入 ${money(commissionBalance)}。购买或续费套餐时，系统会优先使用账户余额。`}
+            </Typography>
+          </DialogContent>
+          <DialogActions>
+            <Button color="inherit" onClick={() => setConfirm(null)}>
+              取消
+            </Button>
+            <Button
+              variant="contained"
+              color={confirm === 'reset' ? 'warning' : 'primary'}
+              disableElevation
+              disabled={
+                working || (confirm === 'transfer' && commissionBalance <= 0)
+              }
+              onClick={() => {
+                if (confirm === 'reset') void resetSecurity()
+                else void transferRebate()
+                setConfirm(null)
+              }}
+            >
+              {confirm === 'reset' ? '确认重置' : '确认转换'}
+            </Button>
+          </DialogActions>
+        </Dialog>
+      )}
     </XboardPage>
   )
 }

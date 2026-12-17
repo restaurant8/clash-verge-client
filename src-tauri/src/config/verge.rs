@@ -287,6 +287,16 @@ impl IVerge {
     /// 有效的clash核心名称
     pub const VALID_CLASH_CORES: &'static [&'static str] = &["muacloud-mihomo", "muacloud-mihomo-alpha"];
 
+    /// Older releases allowed both modes. Keep the less invasive system proxy
+    /// when loading a file that does not say which switch was enabled last.
+    pub(crate) fn normalize_proxy_modes(&mut self) -> bool {
+        if self.enable_system_proxy == Some(true) && self.enable_tun_mode == Some(true) {
+            self.enable_tun_mode = Some(false);
+            return true;
+        }
+        false
+    }
+
     /// 验证并修正配置文件中的clash_core值
     pub async fn validate_and_fix_config() -> Result<()> {
         let config_path = dirs::verge_path()?;
@@ -295,7 +305,7 @@ impl IVerge {
             Err(_) => Self::template(),
         };
 
-        let mut needs_fix = false;
+        let mut needs_fix = config.normalize_proxy_modes();
 
         if let Some(ref core) = config.clash_core {
             let core_str = core.trim();
@@ -359,6 +369,7 @@ impl IVerge {
         match dirs::verge_path() {
             Ok(path) => match help::read_yaml::<Self>(&path).await {
                 Ok(mut config) => {
+                    config.normalize_proxy_modes();
                     // compatibility
                     if let Some(start_page) = config.start_page.clone()
                         && start_page == "/home"
@@ -429,7 +440,7 @@ impl IVerge {
             use_default_bypass: Some(true),
             proxy_guard_duration: Some(30),
             auto_close_connection: Some(true),
-            auto_check_update: Some(false),
+            auto_check_update: Some(true),
             enable_builtin_enhanced: Some(true),
             auto_log_clean: Some(2), // 1: 1天, 2: 7天, 3: 30天, 4: 90天
             enable_auto_backup_schedule: Some(false),
@@ -581,6 +592,30 @@ impl IVerge {
 #[cfg(test)]
 mod tests {
     use super::IVerge;
+
+    #[test]
+    fn legacy_dual_proxy_config_keeps_only_system_proxy() {
+        let mut config = IVerge {
+            enable_system_proxy: Some(true),
+            enable_tun_mode: Some(true),
+            ..IVerge::default()
+        };
+        assert!(config.normalize_proxy_modes());
+        assert_eq!(config.enable_system_proxy, Some(true));
+        assert_eq!(config.enable_tun_mode, Some(false));
+        assert!(!config.normalize_proxy_modes());
+    }
+
+    #[test]
+    fn single_tun_config_is_preserved() {
+        let mut config = IVerge {
+            enable_tun_mode: Some(true),
+            ..IVerge::default()
+        };
+        assert!(!config.normalize_proxy_modes());
+        assert_eq!(config.enable_tun_mode, Some(true));
+        assert_eq!(config.enable_system_proxy, None);
+    }
 
     #[test]
     fn new_config_template_enables_dns_settings() {

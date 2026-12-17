@@ -37,15 +37,7 @@ const SettingSystem = ({ onError }: Props) => {
       <SysproxyViewer ref={sysproxyRef} />
       <TunViewer ref={tunRef} />
 
-      <ProxyControlSwitches
-        label={t('settings.sections.system.toggles.tunMode')}
-        onError={onError}
-      />
-
-      <ProxyControlSwitches
-        label={t('settings.sections.system.toggles.systemProxy')}
-        onError={onError}
-      />
+      <ProxyControlSwitches mode="both" onError={onError} />
 
       <SettingItem label={t('settings.sections.system.fields.autoLaunch')}>
         <GuardState

@@ -3,16 +3,16 @@ const OS = getSystem()
 
 // default theme setting
 export const defaultTheme = {
-  primary_color: '#007AFF',
-  secondary_color: '#FC9B76',
-  primary_text: '#000000',
-  secondary_text: '#3C3C4399',
-  info_color: '#007AFF',
-  error_color: '#FF3B30',
-  warning_color: '#FF9500',
+  primary_color: '#087F63',
+  secondary_color: '#4572B0',
+  primary_text: '#122945',
+  secondary_text: '#576B82',
+  info_color: '#2569AD',
+  error_color: '#C13D40',
+  warning_color: '#AF5C09',
   success_color: '#06943D',
-  background_color: '#F5F5F5',
-  font_family: `-apple-system, BlinkMacSystemFont,"Microsoft YaHei UI", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial, sans-serif, "Apple Color Emoji"${
+  background_color: '#FFFFFF',
+  font_family: `-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", Roboto, "Helvetica Neue", Arial, sans-serif, "Apple Color Emoji"${
     OS === 'windows' ? ', twemoji mozilla' : ''
   }`,
 }
@@ -20,13 +20,13 @@ export const defaultTheme = {
 // dark mode
 export const defaultDarkTheme = {
   ...defaultTheme,
-  primary_color: '#0A84FF',
-  secondary_color: '#FF9F0A',
+  primary_color: '#58DCB4',
+  secondary_color: '#92B9F5',
   primary_text: '#FFFFFF',
-  background_color: '#2E303D',
-  secondary_text: '#EBEBF599',
-  info_color: '#0A84FF',
+  background_color: '#17273B',
+  secondary_text: '#A6BBD3',
+  info_color: '#83BCFA',
   error_color: '#FF453A',
-  warning_color: '#FF9F0A',
+  warning_color: '#F7B955',
   success_color: '#30D158',
 }

@@ -1,6 +1,6 @@
 [package]
 name = "muacloud-client"
-version = "2.5.7"
+version = "2.5.8"
 description = "MuaCloud Native Control Client"
 authors = ["zzzgydi", "Tunglies", "wonfen", "MystiPanda"]
 license = "GPL-3.0-only"
@@ -109,6 +109,9 @@ dark-light = { git = "https://github.com/rust-dark-light/dark-light" }
 windows-sys.workspace = true
 bytes = "1.11.1"
 tokio-util = { version = "0.7.18", features = ["time"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"

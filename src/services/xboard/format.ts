@@ -22,10 +22,12 @@ export const formatDateTime = (value: unknown) => {
 export const formatCurrency = (value: unknown, currency = 'CNY') => {
   const amount = Number(value ?? 0)
   if (!Number.isFinite(amount)) return '-'
-  const normalized = amount > 1000 ? amount / 100 : amount
+  // XBoard uses minor units for every amount, including orders below ¥10.
+  const normalized = amount / 100
+  const code = /^[a-z]{3}$/i.test(currency) ? currency : 'CNY'
   return new Intl.NumberFormat('zh-CN', {
     style: 'currency',
-    currency,
+    currency: code,
     maximumFractionDigits: 2,
   }).format(normalized)
 }
@@ -40,6 +42,8 @@ export const orderStatusText = (status: unknown) => {
     paid: '支付成功',
     success: '支付成功',
     completed: '支付成功',
+    processing: '开通中',
+    discounted: '已折抵',
     pending: '待支付',
     unpaid: '待支付',
     canceled: '已取消',

@@ -31,7 +31,7 @@
     }
 
     &__left {
-      flex: 0 0 188px;
+      flex: 0 0 172px;
       display: flex;
       height: 100%;
       width: 100%;
@@ -48,62 +48,36 @@
       background: var(--surface-color);
 
       .the-logo {
-        // 顶部品牌区域隐藏：窗口标题栏已有品牌，侧边栏不再重复显示。
-        display: none;
-
+        display: flex;
+        align-items: center;
+        gap: 10px;
         position: relative;
-        flex: 0 0 58px;
-        height: 100%;
-        padding: 0 20px;
-        flex-direction: column;
-        justify-content: center;
-        align-items: flex-start;
-        align-self: stretch;
-        box-sizing: border-box;
+        flex: 0 0 70px;
+        padding: 0 19px;
+        min-width: 0;
 
-        img,
-        svg {
+        .brand-logo {
+          width: 33px;
+          height: 33px;
+          border-radius: 10px;
           pointer-events: none;
         }
 
-        .brand-logo {
-          width: auto;
-          height: 30px;
-          max-width: 100%;
-          object-fit: contain;
-        }
-
         .brand-text {
-          min-width: 0;
-          display: flex;
-          flex-direction: column;
-          justify-content: center;
-          line-height: 1.15;
-
-          span {
-            max-width: 125px;
-            line-height: 1.2;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-            font-size: 16px;
-            font-weight: 800;
-          }
-
-          small {
-            margin-top: 3px;
-            color: var(--primary-main);
-            font-size: 10px;
-            font-weight: 800;
-            letter-spacing: 0;
-            text-transform: uppercase;
-          }
+          flex: 1;
+          font-size: 18px;
+          font-weight: 750;
+          letter-spacing: -0.55px;
+          overflow: hidden;
+          white-space: nowrap;
+          text-overflow: ellipsis;
+          pointer-events: none;
         }
 
         .the-newbtn {
           position: absolute;
-          right: 10px;
-          top: 15px;
+          right: 0;
+          top: 0;
           border-radius: 8px;
           padding: 2px 4px;
           transform: scale(0.8);
@@ -111,21 +85,17 @@
       }
 
       .the-menu {
-        // 撑满 logo(已隐藏)与流量图之间的空间，菜单项均匀分布、自适应窗口高度，
-        // 避免下方留白。
         flex: 1 1 auto;
-        display: flex;
-        flex-direction: column;
-        justify-content: space-evenly;
         overflow-y: auto;
-        margin-bottom: 0px;
-        padding: 8px 0;
+        margin: 0;
+        padding: 0 0 8px;
         scrollbar-width: none;
 
-        .MuiListItemButton-root {
-          min-height: 36px;
-          margin: 2px 10px;
-          border-radius: 6px;
+        @media (max-height: 660px) {
+          .MuiListItemButton-root {
+            min-height: 35px;
+            padding-block: 3px;
+          }
         }
 
         &::-webkit-scrollbar {
@@ -135,11 +105,15 @@
       }
 
       .the-traffic {
-        flex: 0 0 60px;
+        flex: 0 0 auto;
+        min-width: 0;
+        margin: 0 14px;
+        border-top: 1px solid var(--panel-border-color);
+        padding: 12px 0 6px;
 
         > div {
           margin: 0 auto;
-          padding: 0 20px;
+          padding: 0 6px;
         }
       }
     }
@@ -147,6 +121,7 @@
     &__right {
       position: relative;
       flex: 1 1 100%;
+      min-width: 0;
       height: 100%;
 
       .the-bar {
@@ -192,14 +167,8 @@
       }
     }
 
-    .layout-content__left .the-logo {
-      flex: 1 0 58px;
-      margin-top: 10px;
-      margin-left: 10px;
+    .layout-content__left {
       padding-top: 5px;
-      padding-left: 10px;
-      padding-right: 20px;
-      padding-bottom: 16px;
     }
 
     .layout-content__right .the-content {
@@ -243,7 +212,7 @@
 
 .layout.layout--nav-collapsed {
   --layout-nav-collapsed-width: 72px;
-  --layout-nav-item-size: 52px;
+  --layout-nav-item-size: 42px;
   --layout-nav-item-radius: 12px;
   --layout-nav-logo-size: 56px;
 

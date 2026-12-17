@@ -85,7 +85,7 @@ export const ProxyGroupNavigator = ({
       }))
   }, [proxyGroupNames])
 
-  if (processedGroups.length === 0) {
+  if (processedGroups.length < 2) {
     return null
   }
 

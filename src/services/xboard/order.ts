@@ -95,33 +95,32 @@ export const getCheckoutUrl = (
   return ''
 }
 
-export const isCheckoutCompleted = (
-  checkout: XboardOrderCheckoutResult | XboardRecord | null | undefined,
-) => {
-  const record =
-    checkout && typeof checkout === 'object' ? (checkout as XboardRecord) : {}
-
-  return (
-    record.type === -1 ||
-    record.type === 2 ||
-    record.data === true ||
-    record.status === 3 ||
-    record.status === 'paid'
-  )
-}
-
-export const getCheckoutMessage = (
-  checkout: XboardOrderCheckoutResult | XboardRecord | null | undefined,
-) => {
-  const record =
-    checkout && typeof checkout === 'object' ? (checkout as XboardRecord) : {}
-  const data = record.data
-  if (typeof record.message === 'string') return record.message
-  if (typeof record.msg === 'string') return record.msg
-  if (data && typeof data === 'object') {
-    const dataRecord = data as XboardRecord
-    if (typeof dataRecord.message === 'string') return dataRecord.message
-    if (typeof dataRecord.msg === 'string') return dataRecord.msg
+// This accepts order/check responses only, never a gateway's checkout type.
+export const getOrderState = (result: unknown) => {
+  const status =
+    result && typeof result === 'object' && 'status' in result
+      ? result.status
+      : result
+  switch (String(status).toLowerCase()) {
+    case '0':
+    case 'pending':
+    case 'unpaid':
+      return 'pending'
+    case '1':
+    case 'processing':
+      return 'processing'
+    case '2':
+    case 'cancelled':
+    case 'canceled':
+      return 'canceled'
+    case '3':
+    case 'paid':
+    case 'completed':
+      return 'completed'
+    case '4':
+    case 'discounted':
+      return 'discounted'
+    default:
+      return 'unknown'
   }
-  return ''
 }

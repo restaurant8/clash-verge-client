@@ -1,52 +1,46 @@
 import {
-  CancelRounded,
-  OpenInNewRounded,
-  PaymentRounded,
-  RefreshRounded,
+  CheckRounded,
+  ExpandMoreRounded,
+  ScheduleRounded,
   ReceiptLongRounded,
 } from '@mui/icons-material'
 import {
   Alert,
+  alpha,
+  Box,
   Button,
-  Chip,
   CircularProgress,
-  Grid,
-  MenuItem,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  Divider,
   Stack,
-  TextField,
   Typography,
 } from '@mui/material'
-import { useLockFn } from 'ahooks'
-import { useEffect, useMemo, useState } from 'react'
+import { useLockFn, useMount } from 'ahooks'
+import { useMemo, useState } from 'react'
 
 import { XboardPage } from '@/components/xboard/xboard-page'
 import { XboardEmpty, XboardPanel } from '@/components/xboard/xboard-primitives'
 import { useXboard } from '@/providers/xboard-context'
-import { openWebUrl } from '@/services/cmds'
 import {
   formatCurrency,
   formatDateTime,
   orderStatusText,
 } from '@/services/xboard/format'
-import {
-  findPaymentById,
-  getCheckoutMessage,
-  getCheckoutUrl,
-  getDefaultPaymentId,
-  getPaymentId,
-  getPaymentLabel,
-  getTradeNo,
-  getUsablePayments,
-  isCheckoutCompleted,
-} from '@/services/xboard/order'
+import { getPaymentId, getTradeNo } from '@/services/xboard/order'
+import type { XboardRecord } from '@/services/xboard/types'
 
-import { sleep } from './utils'
+import { PaymentChoice, RefreshButton } from './commerce'
+import { useOrderCheckout } from './use-order-checkout'
+import { periodLabel, usePaymentChoice } from './use-payment-choice'
 
-const getOrderStatus = (order: any) =>
+const getOrderStatus = (order: XboardRecord) =>
   String(order.status ?? order.order_status ?? '').toLowerCase()
 
 const isPendingOrderStatus = (status: string) =>
-  status === '0' || status === '' || status === 'pending' || status === 'unpaid'
+  status === '0' || status === 'pending' || status === 'unpaid'
 
 const isPaidOrderStatus = (status: string) =>
   status === '3' ||
@@ -54,21 +48,185 @@ const isPaidOrderStatus = (status: string) =>
   status === 'success' ||
   status === 'completed'
 
-const isPayableOrder = (order: any) => {
+const isZeroAmount = (order: XboardRecord) =>
+  order.total_amount === 0 || order.total_amount === '0'
+
+const isPayableOrder = (order: XboardRecord) => {
   return isPendingOrderStatus(getOrderStatus(order))
 }
 
-const isVisibleOrder = (order: any) => {
+const isVisibleOrder = (order: XboardRecord) => {
   const status = getOrderStatus(order)
-  return isPendingOrderStatus(status) || isPaidOrderStatus(status)
+  return (
+    isPendingOrderStatus(status) ||
+    isPaidOrderStatus(status) ||
+    status === '1' ||
+    status === 'processing'
+  )
+}
+
+const orderNumber = (order: XboardRecord) =>
+  getTradeNo(order) || String(order.id ?? '')
+const orderName = (order: XboardRecord) =>
+  String(order.plan?.name || order.plan_name || '套餐订单')
+
+const OrderSummary = ({
+  order,
+  currency,
+}: {
+  order: XboardRecord
+  currency: string
+}) => {
+  const [expanded, setExpanded] = useState(false)
+  const status = getOrderStatus(order)
+  const pending = isPayableOrder(order)
+  const paid = isPaidOrderStatus(status)
+  const tone = pending ? 'warning' : paid ? 'primary' : 'info'
+  const Icon = pending
+    ? ReceiptLongRounded
+    : paid
+      ? CheckRounded
+      : ScheduleRounded
+  const createdAt = order.created_at ?? order.createdAt
+  const period = periodLabel(order.period)
+  const money = (amount: unknown) =>
+    formatCurrency(amount, order.currency ?? order.plan?.currency ?? currency)
+  const details = [
+    ['订单号', orderNumber(order) || '暂无'],
+    ['支付时间', Number(order.paid_at) > 0 && formatDateTime(order.paid_at)],
+    ['支付方式', order.payment?.name],
+    [
+      '优惠金额',
+      Number(order.discount_amount) > 0 && money(order.discount_amount),
+    ],
+    [
+      '套餐折抵',
+      Number(order.surplus_amount) > 0 && money(order.surplus_amount),
+    ],
+    [
+      '余额抵扣',
+      Number(order.balance_amount) > 0 && money(order.balance_amount),
+    ],
+    ['返还余额', Number(order.refund_amount) > 0 && money(order.refund_amount)],
+  ]
+  return (
+    <Box>
+      <Stack direction="row" spacing={1.5} sx={{ alignItems: 'center' }}>
+        <Box
+          sx={(theme) => ({
+            color:
+              theme.palette[tone][
+                theme.palette.mode === 'dark' ? 'light' : 'dark'
+              ],
+            bgcolor: alpha(theme.palette[tone].main, 0.1),
+            borderRadius: '12px',
+            width: 40,
+            height: 40,
+            flexShrink: 0,
+            display: 'grid',
+            placeItems: 'center',
+          })}
+        >
+          <Icon sx={{ fontSize: 21 }} />
+        </Box>
+        <Box sx={{ flex: 1, minWidth: 0 }}>
+          <Typography
+            sx={{ overflowWrap: 'anywhere', fontWeight: 700, fontSize: 15 }}
+          >
+            {orderName(order)}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            {[period, Number(createdAt) > 0 && formatDateTime(createdAt)]
+              .filter(Boolean)
+              .join(' · ')}
+          </Typography>
+        </Box>
+        <Box sx={{ textAlign: 'right' }}>
+          <Typography
+            sx={{
+              fontWeight: 700,
+              fontSize: 16,
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
+            {money(order.total_amount ?? order.amount ?? order.price)}
+          </Typography>
+          <Typography
+            variant="caption"
+            sx={(theme) => ({
+              fontWeight: 600,
+              color:
+                theme.palette[tone][
+                  theme.palette.mode === 'dark' ? 'light' : 'dark'
+                ],
+            })}
+          >
+            {orderStatusText(status)}
+          </Typography>
+        </Box>
+        <Button
+          size="small"
+          color="inherit"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+          endIcon={
+            <ExpandMoreRounded
+              sx={{ transform: expanded ? 'rotate(180deg)' : 'none' }}
+            />
+          }
+          sx={{ color: 'text.secondary', '& .MuiButton-endIcon': { ml: 0.25 } }}
+        >
+          {expanded ? '收起' : '详情'}
+        </Button>
+      </Stack>
+      {expanded && (
+        <Stack
+          spacing={0.75}
+          sx={{
+            mt: 1.5,
+            py: 1.25,
+            px: 1.75,
+            bgcolor: 'action.hover',
+            borderRadius: '12px',
+          }}
+        >
+          {details.map(([label, value]) =>
+            value ? (
+              <Stack
+                key={label}
+                direction="row"
+                spacing={2}
+                sx={{ justifyContent: 'space-between' }}
+              >
+                <Typography
+                  variant="body2"
+                  color="text.secondary"
+                  sx={{ flexShrink: 0 }}
+                >
+                  {label}
+                </Typography>
+                <Typography
+                  variant="body2"
+                  sx={{ overflowWrap: 'anywhere', userSelect: 'text' }}
+                >
+                  {value}
+                </Typography>
+              </Stack>
+            ) : null,
+          )}
+        </Stack>
+      )}
+    </Box>
+  )
 }
 
 const OrdersPage = () => {
   const {
     session,
     client,
-    refreshAccount,
     resourceCache,
+    appConfig,
+    remote,
     loadOrders,
     loadPlans,
   } = useXboard()
@@ -76,65 +234,41 @@ const OrdersPage = () => {
   const [busyAction, setBusyAction] = useState<
     'pay' | 'cancel' | 'refresh' | null
   >(null)
-  const [selectedPayment, setSelectedPayment] = useState('')
+  const [cancelTarget, setCancelTarget] = useState<XboardRecord | null>(null)
   const [message, setMessage] = useState('')
   const [messageType, setMessageType] = useState<'success' | 'error' | 'info'>(
     'info',
   )
 
-  useEffect(() => {
-    void Promise.all([loadOrders(), loadPlans()])
-  }, [loadOrders, loadPlans])
-
-  const allOrders = resourceCache.orders ?? []
-  const orders = useMemo(() => allOrders.filter(isVisibleOrder), [allOrders])
-  const payments = useMemo(
-    () => getUsablePayments(resourceCache.payments ?? []),
-    [resourceCache.payments],
-  )
-  const defaultPayment = useMemo(
-    () => getDefaultPaymentId(payments),
-    [payments],
-  )
-  const selectedPaymentValue = selectedPayment || defaultPayment
-  const paymentLabel = useMemo(
-    () =>
-      payments.length
-        ? getPaymentLabel(findPaymentById(payments, selectedPaymentValue))
-        : '暂无可用支付方式',
-    [payments, selectedPaymentValue],
-  )
-  const hasPayableOrder = orders.some(isPayableOrder)
-
-  const pollOrder = async (tradeNo: string) => {
-    if (!session) return
-    for (let index = 0; index < 30; index += 1) {
-      const result = await client.checkOrder(session.authData, tradeNo)
-      const status = result?.status ?? result
-      setMessage(`订单 ${tradeNo}：${orderStatusText(status)}`)
-      if (String(status) === '3') {
-        await Promise.all([refreshAccount(), loadOrders(true)])
-        setMessageType('success')
-        setMessage('支付已确认，权益已刷新')
-        return
-      }
-      await sleep(3000)
-    }
-    setMessageType('info')
-    setMessage('支付状态暂未确认，可稍后刷新订单或再次继续支付')
-  }
-
-  const startOrderPolling = (tradeNo: string) => {
-    void pollOrder(tradeNo).catch((error) => {
+  // The user may have left the checkout screen to pay in a browser.
+  useMount(() => {
+    void Promise.all([loadOrders(true), loadPlans()]).catch(() => {
       setMessageType('error')
-      setMessage(error instanceof Error ? error.message : '订单状态确认失败')
+      setMessage('订单或支付方式加载失败，请刷新后重试。')
     })
-  }
+  })
 
-  const continuePay = useLockFn(async (order: any) => {
+  const currency = String(
+    appConfig?.payment_config?.currency ??
+      appConfig?.currency ??
+      remote.bootstrap?.payment_config?.currency ??
+      'CNY',
+  )
+  const allOrders = useMemo(
+    () => resourceCache.orders ?? [],
+    [resourceCache.orders],
+  )
+  const orders = useMemo(() => allOrders.filter(isVisibleOrder), [allOrders])
+  const pending = orders.filter(isPayableOrder)
+  const history = orders.filter((order) => !isPayableOrder(order))
+  const payment = usePaymentChoice(resourceCache.payments)
+  const selectedPaymentValue = payment.value
+
+  const checkoutFlow = useOrderCheckout(setMessage, setMessageType)
+
+  const continuePay = useLockFn(async (order: XboardRecord) => {
     if (!session) return
-    const tradeNo =
-      getTradeNo(order) || String(order.trade_no ?? order.id ?? '')
+    const tradeNo = orderNumber(order)
     if (!tradeNo) return
     setBusyTradeNo(tradeNo)
     setBusyAction('pay')
@@ -146,33 +280,12 @@ const OrdersPage = () => {
         getPaymentId(order.payment) ||
         String(order.payment_id ?? order.method ?? '')
 
-      if (!paymentId) {
-        throw new Error('当前没有可用支付方式，请刷新套餐或检查后台支付配置')
+      if (!paymentId && !isZeroAmount(order)) {
+        throw new Error('暂无可用支付方式，请刷新订单或联系客服。')
       }
 
-      const checkout = await client.checkoutOrder(session.authData, {
-        trade_no: tradeNo,
-        method: paymentId,
-      })
-
-      if (isCheckoutCompleted(checkout)) {
-        await Promise.all([refreshAccount(), loadOrders(true)])
-        setMessageType('success')
-        setMessage('订单已完成，权益已刷新')
-        return
-      }
-
-      const checkoutUrl = getCheckoutUrl(checkout)
-      if (checkoutUrl) {
-        await openWebUrl(checkoutUrl)
-        setMessage('已打开支付页，支付完成后会自动尝试确认订单')
-      } else {
-        setMessage(
-          getCheckoutMessage(checkout) ||
-            '支付请求已提交，支付完成后请刷新订单状态',
-        )
-      }
-      startOrderPolling(tradeNo)
+      const submit = checkoutFlow.begin()
+      await submit(tradeNo, isZeroAmount(order) ? '' : paymentId)
     } catch (error) {
       setMessageType('error')
       setMessage(
@@ -184,17 +297,21 @@ const OrdersPage = () => {
     }
   })
 
-  const cancelOrder = useLockFn(async (order: any) => {
+  const cancelOrder = useLockFn(async (order: XboardRecord) => {
     if (!session) return
-    const tradeNo = String(order.trade_no ?? order.id ?? '')
+    const tradeNo = orderNumber(order)
     if (!tradeNo) return
     setBusyTradeNo(tradeNo)
     setBusyAction('cancel')
     try {
       await client.cancelOrder(session.authData, tradeNo)
+      checkoutFlow.stop()
       setMessageType('success')
       setMessage(`订单 ${tradeNo} 已提交取消`)
-      await loadOrders(true)
+      await loadOrders(true).catch(() => {
+        setMessageType('info')
+        setMessage('订单已取消，请稍后刷新列表。')
+      })
     } catch (error) {
       setMessageType('error')
       setMessage(error instanceof Error ? error.message : '取消订单失败')
@@ -207,7 +324,11 @@ const OrdersPage = () => {
   const refreshOrders = useLockFn(async () => {
     setBusyAction('refresh')
     try {
-      await loadOrders(true)
+      await Promise.all([loadOrders(true), loadPlans(true)])
+      setMessage('')
+    } catch {
+      setMessageType('error')
+      setMessage('刷新失败，请稍后重试。')
     } finally {
       setBusyAction(null)
     }
@@ -221,163 +342,152 @@ const OrdersPage = () => {
     )
   }
 
+  const busy = busyAction !== null
   return (
     <XboardPage
-      title="订单"
+      title="我的订单"
+      subtitle={
+        pending.length
+          ? '已付款但状态还没更新？请先刷新订单，避免重复支付。'
+          : '查看套餐购买和续费记录。'
+      }
       action={
-        <Button
-          variant="outlined"
-          startIcon={
-            busyAction === 'refresh' ? (
-              <CircularProgress color="inherit" size={16} />
-            ) : (
-              <RefreshRounded />
-            )
-          }
-          disabled={busyAction === 'refresh'}
+        <RefreshButton
+          label="刷新订单"
+          busy={busyAction === 'refresh'}
+          disabled={busy}
           onClick={() => void refreshOrders()}
-        >
-          刷新订单
-        </Button>
+        />
       }
     >
       <Stack spacing={2}>
         {message && <Alert severity={messageType}>{message}</Alert>}
 
-        {hasPayableOrder && (
-          <XboardPanel title="支付设置">
-            <TextField
-              select
-              label="支付方式"
-              value={selectedPaymentValue}
-              onChange={(event) => setSelectedPayment(event.target.value)}
-              fullWidth
-              helperText={`当前：${paymentLabel}`}
-              slotProps={{
-                input: {
-                  startAdornment: <PaymentRounded sx={{ mr: 1 }} />,
-                },
-              }}
-            >
-              {payments.length ? (
-                payments.map((payment) => {
-                  const id = getPaymentId(payment)
-                  return (
-                    <MenuItem key={id} value={id}>
-                      {getPaymentLabel(payment)}
-                    </MenuItem>
-                  )
-                })
-              ) : (
-                <MenuItem value="">暂无可用支付方式</MenuItem>
-              )}
-            </TextField>
+        {pending.map((order, index) => {
+          const tradeNo = orderNumber(order)
+          const free = isZeroAmount(order)
+          return (
+            <XboardPanel key={tradeNo || index}>
+              <OrderSummary order={order} currency={currency} />
+              <Divider sx={{ my: 2 }} />
+              <Stack
+                direction="row"
+                spacing={1}
+                sx={{ alignItems: 'center', justifyContent: 'flex-end' }}
+              >
+                {free ? (
+                  <Typography
+                    variant="body2"
+                    color="text.secondary"
+                    sx={{ mr: 'auto' }}
+                  >
+                    无需付款，确认后即可申请开通。
+                  </Typography>
+                ) : (
+                  <Box sx={{ flex: 1, minWidth: 0 }}>
+                    <Box sx={{ maxWidth: 260 }}>
+                      <PaymentChoice choice={payment} disabled={busy} />
+                    </Box>
+                  </Box>
+                )}
+                <Button
+                  color="inherit"
+                  disabled={busy || !tradeNo}
+                  startIcon={
+                    busyTradeNo === tradeNo && busyAction === 'cancel' ? (
+                      <CircularProgress color="inherit" size={16} />
+                    ) : undefined
+                  }
+                  sx={{ color: 'text.secondary' }}
+                  onClick={() => setCancelTarget(order)}
+                >
+                  取消订单
+                </Button>
+                <Button
+                  variant="contained"
+                  disableElevation
+                  startIcon={
+                    busyTradeNo === tradeNo && busyAction === 'pay' ? (
+                      <CircularProgress color="inherit" size={16} />
+                    ) : undefined
+                  }
+                  sx={{ minHeight: 40, px: 2.75 }}
+                  disabled={
+                    busy || !tradeNo || (!selectedPaymentValue && !free)
+                  }
+                  onClick={() => void continuePay(order)}
+                >
+                  {free ? '确认开通' : '继续支付'}
+                </Button>
+              </Stack>
+            </XboardPanel>
+          )
+        })}
+
+        {history.length > 0 && (
+          <XboardPanel title="订单记录">
+            <Stack spacing={2} divider={<Divider />}>
+              {history.map((order, index) => (
+                <OrderSummary
+                  key={orderNumber(order) || index}
+                  order={order}
+                  currency={currency}
+                />
+              ))}
+            </Stack>
           </XboardPanel>
         )}
-
-        {orders.length ? (
-          <Grid container spacing={1.5}>
-            {orders.map((order, index) => {
-              const tradeNo = String(order.trade_no ?? order.id ?? index)
-              const status = String(order.status ?? order.order_status ?? '')
-              const canPay = isPayableOrder(order)
-
-              return (
-                <Grid size={{ xs: 12, md: 6 }} key={tradeNo}>
-                  <XboardPanel
-                    title={
-                      order.plan?.name ?? order.plan_name ?? `订单 ${index + 1}`
-                    }
-                    action={
-                      <Chip
-                        size="small"
-                        color={
-                          status === '3'
-                            ? 'success'
-                            : canPay
-                              ? 'warning'
-                              : 'default'
-                        }
-                        label={orderStatusText(status)}
-                      />
-                    }
-                  >
-                    <Stack spacing={1.2}>
-                      <Stack
-                        direction="row"
-                        spacing={1}
-                        sx={{ alignItems: 'center' }}
-                      >
-                        <ReceiptLongRounded fontSize="small" />
-                        <Typography variant="body2" sx={{ fontWeight: 800 }}>
-                          {tradeNo}
-                        </Typography>
-                      </Stack>
-                      <Typography variant="body2" color="text.secondary">
-                        金额：
-                        {formatCurrency(
-                          order.total_amount ?? order.amount ?? order.price,
-                        )}
-                      </Typography>
-                      <Typography variant="body2" color="text.secondary">
-                        创建：
-                        {formatDateTime(order.created_at ?? order.createdAt)}
-                      </Typography>
-                      {canPay && (
-                        <Stack direction="row" spacing={1}>
-                          <Button
-                            variant="contained"
-                            disableElevation
-                            startIcon={
-                              busyTradeNo === tradeNo &&
-                              busyAction === 'pay' ? (
-                                <CircularProgress color="inherit" size={16} />
-                              ) : (
-                                <OpenInNewRounded />
-                              )
-                            }
-                            disabled={
-                              busyTradeNo === tradeNo || !selectedPaymentValue
-                            }
-                            onClick={() => void continuePay(order)}
-                          >
-                            继续支付
-                          </Button>
-                          <Button
-                            color="error"
-                            variant="outlined"
-                            startIcon={
-                              busyTradeNo === tradeNo &&
-                              busyAction === 'cancel' ? (
-                                <CircularProgress color="inherit" size={16} />
-                              ) : (
-                                <CancelRounded />
-                              )
-                            }
-                            disabled={busyTradeNo === tradeNo}
-                            onClick={() => void cancelOrder(order)}
-                          >
-                            取消
-                          </Button>
-                        </Stack>
-                      )}
-                    </Stack>
-                  </XboardPanel>
-                </Grid>
-              )
-            })}
-          </Grid>
-        ) : (
-          <XboardEmpty
-            title="暂无订单"
-            description={
-              allOrders.length
-                ? '当前没有待支付或支付成功的订单。'
-                : '当前账户暂无订单记录。'
-            }
-          />
-        )}
+        {!orders.length &&
+          (!resourceCache.orders && !message ? (
+            <Box sx={{ display: 'grid', placeItems: 'center', minHeight: 180 }}>
+              <CircularProgress aria-label="正在加载订单" size={24} />
+            </Box>
+          ) : (
+            <XboardEmpty
+              title="暂无订单"
+              description={
+                allOrders.length
+                  ? '当前没有待支付、开通中或已完成的订单。'
+                  : '购买套餐后，可以在这里查看订单和支付状态。'
+              }
+            />
+          ))}
       </Stack>
+      <Dialog
+        open={Boolean(cancelTarget)}
+        onClose={() => setCancelTarget(null)}
+        fullWidth
+        maxWidth="xs"
+      >
+        <DialogTitle>要取消这笔订单吗？</DialogTitle>
+        <DialogContent>
+          {cancelTarget && (
+            <Typography
+              sx={{ overflowWrap: 'anywhere', fontWeight: 600, mb: 1 }}
+            >
+              {orderName(cancelTarget)} · {orderNumber(cancelTarget)}
+            </Typography>
+          )}
+          <Typography variant="body2" color="text.secondary">
+            取消后需要重新下单。如果已经付款，请保留订单并刷新支付状态。
+          </Typography>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setCancelTarget(null)}>保留订单</Button>
+          <Button
+            variant="contained"
+            disableElevation
+            color="error"
+            disabled={busy}
+            onClick={() => {
+              if (cancelTarget) void cancelOrder(cancelTarget)
+              setCancelTarget(null)
+            }}
+          >
+            确认取消
+          </Button>
+        </DialogActions>
+      </Dialog>
     </XboardPage>
   )
 }

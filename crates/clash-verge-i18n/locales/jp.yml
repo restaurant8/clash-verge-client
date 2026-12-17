@@ -26,11 +26,6 @@ notifications:
   appHidden:
     title: アプリが非表示
     body: MuaCloud はバックグラウンドで実行中です。
-  updateReady:
-    title: MuaCloud Update
-    body: A new version (v{version}) has been downloaded and is ready to install.
-    installNow: Install Now
-    later: Later
 service:
   adminInstallPrompt: MuaCloud サービスのインストールには管理者権限が必要です。
   adminUninstallPrompt: MuaCloud サービスのアンインストールには管理者権限が必要です。

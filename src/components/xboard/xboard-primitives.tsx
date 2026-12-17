@@ -23,10 +23,10 @@ export const XboardPanel = ({ title, action, children, sx }: PanelProps) => (
     elevation={0}
     sx={[
       {
-        p: 2,
+        p: 2.4,
         border: '1px solid',
         borderColor: 'var(--panel-border-color)',
-        borderRadius: 1,
+        borderRadius: '16px',
         bgcolor: 'var(--surface-color)',
         boxShadow: 'var(--panel-shadow)',
       },
@@ -44,7 +44,7 @@ export const XboardPanel = ({ title, action, children, sx }: PanelProps) => (
           minWidth: 0,
         }}
       >
-        <Typography variant="subtitle1" sx={{ minWidth: 0, fontWeight: 800 }}>
+        <Typography variant="subtitle1" sx={{ minWidth: 0, fontWeight: 700 }}>
           {title}
         </Typography>
         {action}
@@ -71,9 +71,9 @@ export const XboardMetric = ({
     sx={[
       {
         minWidth: 0,
-        minHeight: 86,
-        p: 1.5,
-        borderRadius: 1,
+        minHeight: 84,
+        p: 2,
+        borderRadius: '16px',
         bgcolor: 'var(--surface-color)',
         border: '1px solid',
         borderColor: 'var(--panel-border-color)',
@@ -89,8 +89,9 @@ export const XboardMetric = ({
       variant="h6"
       sx={[
         {
-          mt: 0.25,
-          fontWeight: 800,
+          mt: 0.55,
+          fontVariantNumeric: 'tabular-nums',
+          fontWeight: 700,
           lineHeight: 1.35,
           overflowWrap: 'break-word',
           wordBreak: 'normal',
@@ -135,14 +136,14 @@ export const XboardEmpty = ({
       justifyContent: 'center',
       textAlign: 'center',
       p: 3,
-      border: '1px dashed',
+      border: '1px solid',
       borderColor: 'var(--empty-border-color)',
-      borderRadius: 1,
+      borderRadius: '16px',
       bgcolor: 'var(--surface-color)',
     }}
   >
     <Stack spacing={1.2} sx={{ alignItems: 'center' }}>
-      <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>
+      <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
         {title}
       </Typography>
       {description && (
@@ -171,7 +172,7 @@ export const XboardTrafficBar = ({
         variant="determinate"
         value={percent}
         color={color}
-        sx={{ height: 8, borderRadius: 1 }}
+        sx={{ height: 7, borderRadius: 6 }}
       />
       <Typography variant="caption" color="text.secondary">
         已使用 {percent.toFixed(1)}%
@@ -187,7 +188,7 @@ export const XboardActionButton = ({
   <Button
     variant="contained"
     disableElevation
-    sx={{ borderRadius: 1, fontWeight: 800, minHeight: 42 }}
+    sx={{ borderRadius: '11px', fontWeight: 700, minHeight: 42 }}
     {...props}
   >
     {children}

@@ -76,8 +76,9 @@ impl Handle {
         });
     }
 
-    pub fn set_is_exiting(&self) {
-        self.is_exiting.store(true, Ordering::Release);
+    /// Only one of quit, restart and session shutdown may start cleanup.
+    pub fn try_begin_exit(&self) -> bool {
+        !self.is_exiting.swap(true, Ordering::AcqRel)
     }
 
     pub fn is_exiting(&self) -> bool {
@@ -108,5 +109,26 @@ impl Handle {
 
     pub fn set_activation_policy_accessory(&self) {
         let _ = self.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::Handle;
+
+    #[test]
+    fn concurrent_requests_only_start_one_cleanup() {
+        let handle = Handle::new();
+        assert!(!handle.is_exiting());
+        let winners = std::thread::scope(|scope| {
+            let requests: Vec<_> = (0..16).map(|_| scope.spawn(|| handle.try_begin_exit())).collect();
+            requests
+                .into_iter()
+                .filter_map(|task| task.join().ok())
+                .filter(|won| *won)
+                .count()
+        });
+        assert_eq!(winners, 1);
+        assert!(handle.is_exiting());
     }
 }

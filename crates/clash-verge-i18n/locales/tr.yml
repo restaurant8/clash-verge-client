@@ -26,11 +26,6 @@ notifications:
   appHidden:
     title: Uygulama Gizlendi
     body: MuaCloud arka planda çalışıyor.
-  updateReady:
-    title: MuaCloud Update
-    body: A new version (v{version}) has been downloaded and is ready to install.
-    installNow: Install Now
-    later: Later
 service:
   adminInstallPrompt: MuaCloud hizmetini kurmak için yönetici ayrıcalıkları gerekir.
   adminUninstallPrompt: MuaCloud hizmetini kaldırmak için yönetici ayrıcalıkları gerekir.

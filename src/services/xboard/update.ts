@@ -1,155 +1,204 @@
-import getSystem from '@/utils/get-system'
-
 import type { XboardRemoteConfig } from './types'
 
-/**
- * Window event the "检查更新" button dispatches; the update dialog listens for it
- * to force a manual check (force-refresh remote config, re-show or report
- * "already up to date").
- */
 export const XBOARD_CHECK_UPDATE_EVENT = 'muacloud-check-update'
 
-export interface XboardDownloadOption {
-  /** User-facing label, e.g. "Apple 芯片" / "Intel 芯片". */
+export interface DesktopRelease {
+  version: string
+  notes: string
+  portable: boolean
+}
+
+export interface UpdateProgress {
+  stage: 'downloading' | 'verifying' | 'installing'
+  downloaded: number
+  total: number | null
+}
+
+interface DownloadOption {
   label: string
-  /** Download URL for this option. */
   url: string
 }
 
-export interface XboardClientUpdate {
-  /** Platform key the update was resolved for. */
-  platform: 'windows' | 'macos'
-  /** Newer version advertised by the remote config. */
-  latestVersion: string
-  /** Primary download URL (first of {@link downloads}); kept for back-compat. */
-  downloadUrl: string
-  /**
-   * One or more download choices. macOS may expose two (Apple Silicon / Intel)
-   * when the remote config provides arch-specific URLs; otherwise a single one.
-   */
-  downloads: XboardDownloadOption[]
-  /** Optional release notes. */
-  notes: string
-  /** When true the user must update before continuing. */
+export interface UpdateOffer extends DesktopRelease {
   forceUpdate: boolean
+  canInstall: boolean
+  downloads: DownloadOption[]
 }
 
-/** First non-empty trimmed string among the candidates, or '' if none. */
-const firstUrl = (...candidates: unknown[]): string => {
-  for (const value of candidates) {
-    if (typeof value === 'string' && value.trim()) return value.trim()
+export const requestUpdateCheck = () => {
+  window.dispatchEvent(new Event(XBOARD_CHECK_UPDATE_EVENT))
+}
+
+// Accept the two-part versions used by older XBoard configs. Build metadata
+// never changes version precedence, and a prerelease precedes the final build.
+const parseVersion = (input: string) => {
+  const match =
+    /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(?:-([\da-z-]+(?:\.[\da-z-]+)*))?(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?$/i.exec(
+      input.trim(),
+    )
+  if (!match) return null
+  const pre = match[4]?.split('.') ?? []
+  if (pre.some((id) => /^0\d+$/.test(id))) return null
+  return { main: [match[1], match[2], match[3] ?? '0'], pre }
+}
+
+export const compareVersions = (a: string, b: string): number | null => {
+  const left = parseVersion(a)
+  const right = parseVersion(b)
+  if (!left || !right) return null
+  const compareNumeric = (x: string, y: string) =>
+    x.length - y.length || (x === y ? 0 : x > y ? 1 : -1)
+  for (let i = 0; i < 3; i++) {
+    const order = compareNumeric(left.main[i], right.main[i])
+    if (order) return order
+  }
+  if (!left.pre.length || !right.pre.length)
+    return right.pre.length - left.pre.length
+  for (let i = 0; i < Math.min(left.pre.length, right.pre.length); i++) {
+    const x = left.pre[i]
+    const y = right.pre[i]
+    if (x === y) continue
+    const xn = /^\d+$/.test(x)
+    const yn = /^\d+$/.test(y)
+    if (xn && yn) return compareNumeric(x, y)
+    if (xn !== yn) return xn ? -1 : 1
+    return x > y ? 1 : -1
+  }
+  return left.pre.length - right.pre.length
+}
+
+const secureUrl = (...choices: unknown[]) => {
+  for (const value of choices) {
+    if (typeof value !== 'string' || !/^https:\/\//i.test(value.trim()))
+      continue
+    try {
+      const url = new URL(value.trim())
+      if (
+        url.protocol === 'https:' &&
+        !url.username &&
+        !url.password &&
+        url.hostname
+      )
+        return url.href
+    } catch {
+      // An invalid mirror must not hide another valid download.
+    }
   }
   return ''
 }
 
-/**
- * Build the macOS download choices. When the remote config provides
- * arch-specific URLs (Apple Silicon and/or Intel) they are offered separately
- * so the user picks the build matching their chip — arch can't be reliably
- * auto-detected from the webview. Falls back to the single `macos_download_url`.
- */
-const resolveMacDownloads = (
-  remoteConfig: XboardRemoteConfig,
-): XboardDownloadOption[] => {
-  const arm = firstUrl(
-    remoteConfig.macos_arm64_download_url,
-    remoteConfig.macos_aarch64_download_url,
-    remoteConfig.macos_apple_silicon_download_url,
+const macDownloads = (config: XboardRemoteConfig) => {
+  const arm = secureUrl(
+    config.macos_arm64_download_url,
+    config.macos_aarch64_download_url,
+    config.macos_apple_silicon_download_url,
   )
-  const intel = firstUrl(
-    remoteConfig.macos_intel_download_url,
-    remoteConfig.macos_x64_download_url,
-    remoteConfig.macos_x86_64_download_url,
+  const intel = secureUrl(
+    config.macos_intel_download_url,
+    config.macos_x64_download_url,
+    config.macos_x86_64_download_url,
   )
-
-  const downloads: XboardDownloadOption[] = []
-  if (arm) downloads.push({ label: 'Apple 芯片（M 系列）', url: arm })
-  if (intel) downloads.push({ label: 'Intel 芯片', url: intel })
-  if (downloads.length) return downloads
-
-  const single = firstUrl(
-    remoteConfig.macos_download_url,
-    remoteConfig.latest_client_url,
+  const fallback = secureUrl(
+    config.macos_download_url,
+    config.latest_client_url,
   )
-  return single ? [{ label: '立即更新', url: single }] : []
-}
-
-/**
- * Compare dotted version strings numerically (e.g. "2.10.0" vs "2.9.5").
- * Returns >0 if [a] is newer than [b], 0 if equal, <0 otherwise. Non-numeric
- * separators are ignored. Mirrors the Android `XboardConfig.compareVersions`.
- */
-export const compareVersions = (a: string, b: string): number => {
-  const split = (value: string) =>
-    value
-      .split(/[^0-9]+/)
-      .filter(Boolean)
-      .map((part) => Number.parseInt(part, 10) || 0)
-
-  const pa = split(a)
-  const pb = split(b)
-  const len = Math.max(pa.length, pb.length)
-  for (let i = 0; i < len; i += 1) {
-    const x = pa[i] ?? 0
-    const y = pb[i] ?? 0
-    if (x !== y) return x - y
+  const options = new Map<string, string>()
+  // Some deployed XBoard configs exchanged the Apple and Intel fields.
+  // Only inspect the final filename, not hostnames, folders or query strings.
+  for (const [url, hint] of [
+    [arm, 'arm'],
+    [intel, 'intel'],
+    [fallback, 'any'],
+  ]) {
+    if (!url || (hint === 'any' && options.size === 2)) continue
+    let filename = new URL(url).pathname.split('/').pop() ?? ''
+    try {
+      filename = decodeURIComponent(filename)
+    } catch {
+      continue
+    }
+    const arch =
+      /(?:^|[^a-z0-9])(?:arm64|aarch64|apple[-_ ]?silicon)(?:[^a-z0-9]|$)/i.test(
+        filename,
+      )
+        ? 'arm'
+        : /(?:^|[^a-z0-9])(?:x64|x86[-_]64|amd64|intel)(?:[^a-z0-9]|$)/i.test(
+              filename,
+            )
+          ? 'intel'
+          : hint
+    if (
+      (arch === 'any' && options.size) ||
+      options.has(arch) ||
+      [...options.values()].includes(url)
+    )
+      continue
+    options.set(arch, url)
   }
-  return 0
+  const downloads: DownloadOption[] = []
+  for (const [arch, label] of [
+    ['arm', 'Apple 芯片（M 系列）'],
+    ['intel', 'Intel 芯片'],
+    ['any', '手动下载'],
+  ]) {
+    const url = options.get(arch)
+    if (url) downloads.push({ label, url })
+  }
+  return downloads
 }
 
-/**
- * Whether the resolved remote config advertises a desktop build newer than
- * [currentVersion] for the current platform (windows/macos), falling back to
- * the shared `version` / `latest_client_url`. Returns the update with its
- * download URL / notes / force flag, or null if up to date or unsupported.
- * Mirrors the Android `XboardClient.androidUpdate`.
- */
 export const resolveClientUpdate = (
-  remoteConfig: XboardRemoteConfig,
+  config: XboardRemoteConfig,
   currentVersion: string,
-): XboardClientUpdate | null => {
-  const system = getSystem()
-  const platform: 'windows' | 'macos' | null =
-    system === 'windows' ? 'windows' : system === 'macos' ? 'macos' : null
-  if (!platform) return null
-
-  const latest =
-    (platform === 'windows'
-      ? remoteConfig.windows_version
-      : remoteConfig.macos_version
-    ).trim() || remoteConfig.version.trim()
-  if (!latest || compareVersions(latest, currentVersion) <= 0) return null
-
-  const downloads =
-    platform === 'windows'
-      ? (() => {
-          const url = firstUrl(
-            remoteConfig.windows_download_url,
-            remoteConfig.latest_client_url,
-          )
-          return url ? [{ label: '立即更新', url }] : []
-        })()
-      : resolveMacDownloads(remoteConfig)
-
-  const downloadUrl = downloads[0]?.url ?? ''
-
-  const notes =
-    (platform === 'windows'
-      ? remoteConfig.windows_update_notes
-      : remoteConfig.macos_update_notes
-    ).trim() || remoteConfig.update_notes.trim()
-
+  platform: string,
+): UpdateOffer | null => {
+  if (platform !== 'windows' && platform !== 'macos') return null
+  const version =
+    config[`${platform}_version`]?.trim() || config.version?.trim()
+  if (!version || (compareVersions(version, currentVersion) ?? 0) <= 0)
+    return null
   const forceUpdate =
-    platform === 'windows'
-      ? remoteConfig.windows_force_update
-      : remoteConfig.macos_force_update
-
+    config[`${platform}_force_update`] ?? config.force_update ?? false
+  const winUrl = secureUrl(
+    config.windows_download_url,
+    config.latest_client_url,
+  )
+  const downloads =
+    platform === 'macos'
+      ? macDownloads(config)
+      : winUrl
+        ? [{ label: '手动下载', url: winUrl }]
+        : []
   return {
-    platform,
-    latestVersion: latest,
-    downloadUrl,
-    downloads,
-    notes,
+    version: version.replace(/^v/i, ''),
+    notes:
+      config[`${platform}_update_notes`]?.trim() ||
+      config.update_notes?.trim() ||
+      '',
     forceUpdate,
+    portable: false,
+    canInstall: false,
+    downloads,
+  }
+}
+
+// XBoard provides policy and manual links only. An in-app install must use
+// exactly the version returned by the native updater for this platform.
+export const resolveUpdateOffer = (
+  native: DesktopRelease | null,
+  legacy: UpdateOffer | null,
+  currentVersion: string,
+): UpdateOffer | null => {
+  if (!native || (compareVersions(native.version, currentVersion) ?? 0) <= 0)
+    return legacy
+  const order = legacy ? compareVersions(native.version, legacy.version) : null
+  if (legacy?.forceUpdate && (order === null || order < 0)) return legacy
+  const sameVersion = legacy && order === 0 ? legacy : null
+  return {
+    ...native,
+    notes: native.notes?.trim() || sameVersion?.notes || '',
+    forceUpdate: Boolean(legacy?.forceUpdate),
+    canInstall: !native.portable,
+    downloads: sameVersion?.downloads ?? [],
   }
 }

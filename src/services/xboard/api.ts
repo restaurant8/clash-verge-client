@@ -8,7 +8,11 @@ import {
   markApiCdnFailure,
 } from './api-domain-health'
 import { xboardFetch } from './http'
-import type { XboardAuthPayload, XboardOrderCheckoutResult } from './types'
+import type {
+  XboardAuthPayload,
+  XboardOrderCheckoutResult,
+  XboardRecord,
+} from './types'
 
 interface RequestOptions {
   method?: 'GET' | 'POST'
@@ -496,8 +500,19 @@ export class XboardApiClient {
     return this.request<any>('/api/v1/user/invite/fetch', { authData })
   }
 
-  inviteDetails(authData: string) {
-    return this.request<any>('/api/v1/user/invite/details', { authData })
+  createInvite(authData: string) {
+    // This GET writes a new invite code. Never race it across mirrors.
+    return this.request<boolean>('/api/v1/user/invite/save', {
+      authData,
+      failover: false,
+    })
+  }
+
+  inviteDetails(authData: string, page = 1, pageSize = 10) {
+    return this.request<{ data: XboardRecord[]; total: number }>(
+      `/api/v1/user/invite/details?current=${page}&page_size=${pageSize}`,
+      { authData },
+    )
   }
 
   telegramBotInfo(authData: string) {

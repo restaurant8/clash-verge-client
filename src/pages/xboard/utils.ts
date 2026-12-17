@@ -18,6 +18,3 @@ export const numberFrom = (...values: unknown[]) => {
 }
 
 export const getId = (value: any) => value?.id ?? value?.plan_id ?? value?.uid
-
-export const sleep = (ms: number) =>
-  new Promise((resolve) => window.setTimeout(resolve, ms))

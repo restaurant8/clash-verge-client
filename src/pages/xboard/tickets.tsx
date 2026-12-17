@@ -11,10 +11,10 @@ import {
   alpha,
   Box,
   Button,
+  ButtonBase,
   Chip,
   CircularProgress,
   Divider,
-  Grid,
   IconButton,
   MenuItem,
   Stack,
@@ -78,6 +78,7 @@ const TicketsPage = () => {
     loadTicketDetail,
   } = useXboard()
   const [selectedIdOverride, setSelectedIdOverride] = useState<string>('')
+  const [composing, setComposing] = useState(false)
   const [subject, setSubject] = useState('')
   const [level, setLevel] = useState('1')
   const [message, setMessage] = useState('')
@@ -148,6 +149,7 @@ const TicketsPage = () => {
         level: Number(level),
         message: message.trim(),
       })
+      setComposing(false)
       setSubject('')
       setMessage('')
       setFeedbackType('success')
@@ -239,20 +241,43 @@ const TicketsPage = () => {
 
   if (!session) {
     return (
-      <XboardPage title="工单">
+      <XboardPage title="客服">
         <XboardEmpty title="请先登录" description="登录后才能提交工单。" />
       </XboardPage>
     )
   }
 
+  const showForm = composing || !selectedId
+  const waiting = ticketMustWaitReply && detail?.last_reply_from === 'user'
+  const refresh = (
+    <Tooltip title="刷新工单">
+      <span>
+        <IconButton
+          aria-label="刷新工单"
+          size="small"
+          disabled={refreshingTickets}
+          onClick={() => void refreshTickets()}
+        >
+          {refreshingTickets ? (
+            <CircularProgress color="inherit" size={18} />
+          ) : (
+            <RefreshRounded fontSize="small" />
+          )}
+        </IconButton>
+      </span>
+    </Tooltip>
+  )
+
   return (
     <XboardPage
-      title="工单"
-      subtitle="提交问题、查看进度，并与客服持续沟通。"
+      title="客服"
       action={
-        <Stack direction="row" spacing={1} sx={{ flexWrap: 'wrap' }}>
+        <Stack
+          direction="row"
+          spacing={1}
+          sx={{ alignItems: 'center', flexWrap: 'wrap' }}
+        >
           <Button
-            variant="outlined"
             startIcon={
               openingOfficial ? (
                 <CircularProgress color="inherit" size={16} />
@@ -267,198 +292,270 @@ const TicketsPage = () => {
           </Button>
           {hasCrisp && (
             <Button
-              variant="contained"
-              disableElevation
+              variant="outlined"
               startIcon={<SupportAgentRounded />}
               onClick={openOnlineSupport}
             >
               在线客服
             </Button>
           )}
+          {!showForm && (
+            <Button
+              variant="contained"
+              startIcon={<AddCommentRounded />}
+              onClick={() => {
+                setComposing(true)
+                setFeedback('')
+              }}
+            >
+              新建工单
+            </Button>
+          )}
         </Stack>
       }
     >
-      <Stack spacing={2} sx={{ minHeight: 0 }}>
-        {feedback && <Alert severity={feedbackType}>{feedback}</Alert>}
-
-        <Grid container spacing={2} sx={{ alignItems: 'stretch' }}>
-          <Grid size={{ xs: 12, lg: 4 }}>
-            <Stack spacing={2} sx={{ height: '100%' }}>
-              <XboardPanel
-                title="新建工单"
-                action={<Chip size="small" label={levelText(level)} />}
-              >
-                <Stack spacing={1.5}>
-                  <Grid container spacing={1.5}>
-                    <Grid size={{ xs: 12, sm: 7, lg: 12, xl: 7 }}>
-                      <TextField
-                        label="主题"
-                        value={subject}
-                        onChange={(event) => setSubject(event.target.value)}
-                        fullWidth
-                      />
-                    </Grid>
-                    <Grid size={{ xs: 12, sm: 5, lg: 12, xl: 5 }}>
-                      <TextField
-                        select
-                        label="工单等级"
-                        value={level}
-                        onChange={(event) => setLevel(event.target.value)}
-                        fullWidth
-                      >
-                        <MenuItem value="0">低</MenuItem>
-                        <MenuItem value="1">普通</MenuItem>
-                        <MenuItem value="2">高</MenuItem>
-                      </TextField>
-                    </Grid>
-                  </Grid>
-                  <TextField
-                    label="消息"
-                    value={message}
-                    onChange={(event) => setMessage(event.target.value)}
-                    fullWidth
-                    multiline
-                    minRows={4}
-                  />
-                  <Button
-                    variant="contained"
-                    disableElevation
-                    fullWidth
-                    startIcon={
-                      creating ? (
-                        <CircularProgress color="inherit" size={16} />
-                      ) : (
-                        <AddCommentRounded />
-                      )
-                    }
-                    disabled={creating || !subject.trim() || !message.trim()}
-                    onClick={() => void createTicket()}
-                    sx={{ minHeight: 42, fontWeight: 800 }}
-                  >
-                    提交工单
-                  </Button>
-                </Stack>
-              </XboardPanel>
-
-              <XboardPanel
-                title="我的工单"
-                action={
-                  <Tooltip title="刷新工单">
-                    <span>
-                      <IconButton
-                        size="small"
-                        disabled={refreshingTickets}
-                        onClick={() => void refreshTickets()}
-                      >
-                        {refreshingTickets ? (
-                          <CircularProgress color="inherit" size={18} />
-                        ) : (
-                          <RefreshRounded fontSize="small" />
-                        )}
-                      </IconButton>
-                    </span>
-                  </Tooltip>
+      <Stack spacing={1.5}>
+        {feedback && (
+          <Alert
+            severity={feedbackType}
+            onClose={() => setFeedback('')}
+            sx={{ overflowWrap: 'anywhere' }}
+          >
+            {feedback}
+          </Alert>
+        )}
+        <Box
+          sx={{
+            '--ticket-height': 'clamp(400px, calc(100vh - 154px), 780px)',
+            display: 'grid',
+            gridTemplateColumns: selectedId
+              ? {
+                  xs: 'minmax(0,1fr)',
+                  sm: 'clamp(194px, 24vw, 286px) minmax(0,1fr)',
                 }
+              : 'minmax(0,1fr)',
+            gap: 1.75,
+            alignItems: 'start',
+          }}
+        >
+          {selectedId && (
+            <XboardPanel
+              title="我的工单"
+              action={refresh}
+              sx={{
+                p: 1.5,
+                display: 'flex',
+                flexDirection: 'column',
+                height: { xs: 'auto', sm: 'var(--ticket-height)' },
+                boxSizing: 'border-box',
+                '& > .MuiStack-root:first-of-type': { pl: 0.75, mb: 1 },
+              }}
+            >
+              <Stack
+                spacing={0.75}
                 sx={{
-                  flex: 1,
-                  minHeight: 260,
-                  display: 'flex',
-                  flexDirection: 'column',
+                  minHeight: 0,
+                  overflowY: 'auto',
+                  maxHeight: { xs: 210, sm: 'none' },
                 }}
               >
-                {tickets.length ? (
-                  <Stack
-                    spacing={1}
-                    sx={{
-                      flex: 1,
-                      minHeight: 0,
-                      maxHeight: { xs: 320, lg: 430 },
-                      overflow: 'auto',
-                      pr: 0.5,
-                    }}
-                  >
-                    {tickets.map((ticket, index) => {
-                      const id = String(getId(ticket) ?? index)
-                      const selected = selectedId === id
-                      return (
-                        <Box
-                          key={id}
-                          onClick={() => setSelectedIdOverride(id)}
-                          sx={(theme) => ({
-                            p: 1.5,
-                            borderRadius: 1,
-                            border: '1px solid',
-                            borderColor: selected
-                              ? theme.palette.primary.main
-                              : theme.palette.divider,
-                            bgcolor: selected
-                              ? alpha(theme.palette.primary.main, 0.07)
-                              : theme.palette.background.paper,
-                            cursor: 'pointer',
-                            transition:
-                              'border-color .16s ease, background-color .16s ease',
-                            '&:hover': {
-                              borderColor: theme.palette.primary.main,
-                              bgcolor: alpha(theme.palette.primary.main, 0.04),
-                            },
-                          })}
+                {tickets.map((ticket, index) => {
+                  const id = String(getId(ticket) ?? index)
+                  const selected = selectedId === id && !showForm
+                  const title = ticketTitle(ticket, index)
+                  return (
+                    <ButtonBase
+                      key={id}
+                      aria-pressed={selected}
+                      onClick={() => {
+                        setSelectedIdOverride(id)
+                        setComposing(false)
+                      }}
+                      sx={(theme) => ({
+                        display: 'block',
+                        p: 1.4,
+                        textAlign: 'left',
+                        flexShrink: 0,
+                        borderRadius: '11px',
+                        border: '1px solid',
+                        borderColor: selected
+                          ? alpha(theme.palette.primary.main, 0.36)
+                          : 'transparent',
+                        bgcolor: selected
+                          ? alpha(theme.palette.primary.main, 0.085)
+                          : 'transparent',
+                        '&:hover, &.Mui-focusVisible': {
+                          bgcolor: alpha(theme.palette.primary.main, 0.11),
+                        },
+                      })}
+                    >
+                      <Typography
+                        component="span"
+                        title={title}
+                        noWrap
+                        sx={{
+                          display: 'block',
+                          fontSize: 14,
+                          fontWeight: 650,
+                          mb: 0.65,
+                        }}
+                      >
+                        {title}
+                      </Typography>
+                      <Typography
+                        component="span"
+                        color="text.secondary"
+                        variant="caption"
+                        sx={{ display: 'block' }}
+                      >
+                        {ticketDate(ticket.created_at)}
+                      </Typography>
+                      <Box
+                        component="span"
+                        sx={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          mt: 0.75,
+                          gap: 0.5,
+                        }}
+                      >
+                        <Typography
+                          component="span"
+                          variant="caption"
+                          sx={{
+                            fontWeight: 600,
+                            color:
+                              statusColor(ticket.status) === 'default'
+                                ? 'text.secondary'
+                                : 'primary.main',
+                          }}
                         >
-                          <Stack spacing={1}>
-                            <Stack
-                              direction="row"
-                              spacing={1}
-                              sx={{
-                                alignItems: 'flex-start',
-                                justifyContent: 'space-between',
-                                minWidth: 0,
-                              }}
-                            >
-                              <Box sx={{ minWidth: 0 }}>
-                                <Typography noWrap sx={{ fontWeight: 800 }}>
-                                  {ticketTitle(ticket, index)}
-                                </Typography>
-                                <Typography
-                                  variant="caption"
-                                  color="text.secondary"
-                                >
-                                  {ticketDate(ticket.created_at)}
-                                </Typography>
-                              </Box>
-                              <Chip
-                                size="small"
-                                color={statusColor(ticket.status)}
-                                label={statusText(ticket.status)}
-                                sx={{ flex: '0 0 auto', fontWeight: 700 }}
-                              />
-                            </Stack>
-                            <Typography
-                              variant="caption"
-                              color="text.secondary"
-                              sx={{ display: 'block' }}
-                            >
-                              优先级：{levelText(ticket.level)}
-                            </Typography>
-                          </Stack>
-                        </Box>
-                      )
-                    })}
-                  </Stack>
+                          {statusText(ticket.status)}
+                        </Typography>
+                        <Typography
+                          component="span"
+                          variant="caption"
+                          color="text.secondary"
+                        >
+                          {levelText(ticket.level)}优先级
+                        </Typography>
+                      </Box>
+                    </ButtonBase>
+                  )
+                })}
+              </Stack>
+            </XboardPanel>
+          )}
+          {showForm ? (
+            <XboardPanel
+              title="新建工单"
+              action={
+                selectedId ? (
+                  <Button size="small" onClick={() => setComposing(false)}>
+                    返回对话
+                  </Button>
                 ) : (
-                  <XboardEmpty
-                    title="暂无工单"
-                    description="创建工单后会在这里显示处理进度。"
+                  refresh
+                )
+              }
+            >
+              <Typography
+                variant="body2"
+                color="text.secondary"
+                sx={{ mb: 2.5 }}
+              >
+                请描述遇到的问题，提交后可在这里查看客服回复。
+              </Typography>
+              <Stack spacing={2}>
+                <Box
+                  sx={{
+                    display: 'grid',
+                    gridTemplateColumns: {
+                      xs: '1fr',
+                      sm: 'minmax(0,1fr) 122px',
+                    },
+                    gap: 1.5,
+                  }}
+                >
+                  <TextField
+                    label="问题标题"
+                    placeholder="例如，连接后无法打开网页"
+                    value={subject}
+                    onChange={(event) => setSubject(event.target.value)}
+                    fullWidth
                   />
-                )}
-              </XboardPanel>
-            </Stack>
-          </Grid>
-
-          <Grid size={{ xs: 12, lg: 8 }}>
-            {selectedId ? (
-              <XboardPanel
-                title={selectedTicket?.subject ?? '工单详情'}
-                action={
+                  <TextField
+                    select
+                    label="优先级"
+                    value={level}
+                    onChange={(event) => setLevel(event.target.value)}
+                    fullWidth
+                  >
+                    <MenuItem value="0">低</MenuItem>
+                    <MenuItem value="1">普通</MenuItem>
+                    <MenuItem value="2">高</MenuItem>
+                  </TextField>
+                </Box>
+                <TextField
+                  label="问题描述"
+                  placeholder="你做了哪些操作？出现了什么提示？请勿填写密码或验证码。"
+                  value={message}
+                  onChange={(event) => setMessage(event.target.value)}
+                  fullWidth
+                  multiline
+                  minRows={5}
+                  maxRows={10}
+                />
+                <Button
+                  variant="contained"
+                  startIcon={
+                    creating ? (
+                      <CircularProgress color="inherit" size={16} />
+                    ) : (
+                      <SendRounded />
+                    )
+                  }
+                  disabled={creating || !subject.trim() || !message.trim()}
+                  onClick={() => void createTicket()}
+                  sx={{ alignSelf: 'flex-end', minHeight: 40 }}
+                >
+                  提交工单
+                </Button>
+              </Stack>
+            </XboardPanel>
+          ) : (
+            <XboardPanel
+              sx={{
+                height: 'var(--ticket-height)',
+                display: 'flex',
+                flexDirection: 'column',
+                boxSizing: 'border-box',
+                minWidth: 0,
+              }}
+            >
+              <Stack
+                direction="row"
+                spacing={1}
+                sx={{ alignItems: 'center', justifyContent: 'space-between' }}
+              >
+                <Typography
+                  component="h2"
+                  sx={{
+                    fontSize: 16,
+                    fontWeight: 700,
+                    overflowWrap: 'anywhere',
+                    maxHeight: 72,
+                    overflowY: 'auto',
+                  }}
+                >
+                  {selectedTicket?.subject ??
+                    selectedTicket?.title ??
+                    '工单详情'}
+                </Typography>
+                {!selectedClosed && (
                   <Button
+                    size="small"
                     color="error"
                     startIcon={
                       closing ? (
@@ -467,152 +564,147 @@ const TicketsPage = () => {
                         <CloseRounded />
                       )
                     }
-                    disabled={closing || selectedClosed}
+                    disabled={closing}
                     onClick={() => void closeTicket()}
+                    sx={{ flexShrink: 0 }}
                   >
-                    关闭
+                    关闭工单
                   </Button>
-                }
+                )}
+              </Stack>
+              <Stack
+                direction="row"
+                spacing={1.25}
                 sx={{
-                  height: '100%',
-                  minHeight: 540,
-                  display: 'flex',
-                  flexDirection: 'column',
+                  mt: 0.75,
+                  mb: 1.75,
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
                 }}
               >
-                <Stack spacing={1.5} sx={{ flex: 1, minHeight: 0 }}>
-                  <Stack
-                    direction="row"
-                    spacing={1}
-                    sx={{
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <Typography variant="body2" color="text.secondary">
-                      工单 #{selectedId}
-                    </Typography>
-                    <Stack direction="row" spacing={1}>
-                      <Chip
-                        size="small"
-                        label={levelText(selectedTicket?.level ?? detail?.level)}
-                        variant="outlined"
-                      />
-                      <Chip
-                        size="small"
-                        color={statusColor(selectedStatus)}
-                        label={statusText(selectedStatus)}
-                        sx={{ fontWeight: 700 }}
-                      />
-                    </Stack>
-                  </Stack>
-
-                  <Divider />
-
-                  <Stack
-                    spacing={1.2}
-                    sx={{
-                      flex: 1,
-                      minHeight: 0,
-                      overflow: 'auto',
-                      pr: 0.5,
-                    }}
-                  >
-                    {messages.length ? (
-                      messages.map((item, index) => {
-                        const fromAdmin = Boolean(item.is_admin)
-                        return (
-                          <Box
-                            key={item.id ?? index}
-                            sx={(theme) => ({
-                              alignSelf: fromAdmin ? 'flex-start' : 'flex-end',
-                              width: { xs: '100%', md: '82%' },
-                              p: 1.5,
-                              borderRadius: 1,
-                              bgcolor: fromAdmin
-                                ? theme.palette.background.paper
-                                : alpha(theme.palette.primary.main, 0.08),
-                              border: '1px solid',
-                              borderColor: fromAdmin
-                                ? theme.palette.divider
-                                : alpha(theme.palette.primary.main, 0.24),
-                            })}
-                          >
-                            <Stack spacing={0.5}>
-                              <Typography
-                                variant="caption"
-                                color="text.secondary"
-                              >
-                                {fromAdmin ? '客服' : '用户'} ·{' '}
-                                {ticketDate(item.created_at)}
-                              </Typography>
-                              <Typography sx={{ whiteSpace: 'pre-wrap' }}>
-                                {messageText(item)}
-                              </Typography>
-                            </Stack>
-                          </Box>
-                        )
-                      })
-                    ) : (
-                      <XboardEmpty
-                        title="暂无对话内容"
-                        description="选择工单后会显示详细沟通记录。"
-                      />
-                    )}
-                  </Stack>
-
-                  <Divider />
-
-                  <Stack
-                    direction={{ xs: 'column', sm: 'row' }}
-                    spacing={1.2}
-                    sx={{ alignItems: 'stretch' }}
-                  >
-                    <TextField
-                      label={selectedClosed ? '工单已关闭' : '回复'}
-                      value={reply}
-                      onChange={(event) => setReply(event.target.value)}
-                      fullWidth
-                      multiline
-                      minRows={2}
-                      disabled={selectedClosed}
-                    />
-                    <Button
-                      variant="contained"
-                      disableElevation
-                      startIcon={
-                        replying ? (
-                          <CircularProgress color="inherit" size={16} />
-                        ) : (
-                          <SendRounded />
-                        )
-                      }
-                      disabled={replying || selectedClosed || !reply.trim()}
-                      onClick={() => void replyTicket()}
-                      sx={{
-                        minWidth: { xs: '100%', sm: 116 },
-                        fontWeight: 800,
-                      }}
-                    >
-                      回复
-                    </Button>
-                  </Stack>
-                </Stack>
-              </XboardPanel>
-            ) : (
-              <XboardPanel
-                title="工单详情"
-                sx={{ height: '100%', minHeight: 540 }}
-              >
-                <XboardEmpty
-                  title="请选择工单"
-                  description="左侧选择一条工单后查看对话和处理状态。"
+                <Chip
+                  label={statusText(selectedStatus)}
+                  size="small"
+                  color={statusColor(selectedStatus)}
+                  variant="outlined"
                 />
-              </XboardPanel>
-            )}
-          </Grid>
-        </Grid>
+                <Typography variant="caption" color="text.secondary">
+                  工单 #{selectedId}
+                </Typography>
+                <Typography variant="caption" color="text.secondary">
+                  {levelText(selectedTicket?.level ?? detail?.level)}优先级
+                </Typography>
+              </Stack>
+              <Divider />
+              <Stack
+                key={selectedId}
+                spacing={2}
+                sx={{
+                  minHeight: 0,
+                  flex: 1,
+                  overflowY: 'auto',
+                  py: 2,
+                  pr: 0.5,
+                }}
+              >
+                {messages.length ? (
+                  messages.map((item, index) => {
+                    const fromAdmin =
+                      item.is_admin == null
+                        ? [false, 0, '0', 'false'].includes(item.is_me)
+                        : ![false, 0, '0', 'false'].includes(item.is_admin)
+                    return (
+                      <Stack
+                        key={item.id ?? index}
+                        spacing={0.5}
+                        sx={{
+                          alignSelf: fromAdmin ? 'flex-start' : 'flex-end',
+                          maxWidth: '90%',
+                          alignItems: fromAdmin ? 'flex-start' : 'flex-end',
+                        }}
+                      >
+                        <Typography variant="caption" color="text.secondary">
+                          {fromAdmin ? '客服' : '我'} ·{' '}
+                          {ticketDate(item.created_at)}
+                        </Typography>
+                        <Typography
+                          variant="body2"
+                          sx={(theme) => ({
+                            whiteSpace: 'pre-wrap',
+                            overflowWrap: 'anywhere',
+                            lineHeight: 1.65,
+                            px: 1.5,
+                            py: 1.15,
+                            borderRadius: fromAdmin
+                              ? '4px 14px 14px 14px'
+                              : '14px 4px 14px 14px',
+                            bgcolor: fromAdmin
+                              ? 'action.hover'
+                              : alpha(theme.palette.primary.main, 0.12),
+                          })}
+                        >
+                          {messageText(item)}
+                        </Typography>
+                      </Stack>
+                    )
+                  })
+                ) : (
+                  <Typography
+                    variant="body2"
+                    color="text.secondary"
+                    sx={{ m: 'auto' }}
+                  >
+                    暂无对话内容
+                  </Typography>
+                )}
+              </Stack>
+              <Divider sx={{ mb: 1.75 }} />
+              {selectedClosed || waiting ? (
+                <Typography
+                  color="text.secondary"
+                  variant="body2"
+                  align="center"
+                >
+                  {selectedClosed
+                    ? '工单已关闭。如需帮助，请新建工单。'
+                    : '请等待客服回复后再发送消息。'}
+                </Typography>
+              ) : (
+                <Stack
+                  direction="row"
+                  spacing={1.25}
+                  sx={{ alignItems: 'flex-end' }}
+                >
+                  <TextField
+                    label="回复"
+                    value={reply}
+                    onChange={(event) => setReply(event.target.value)}
+                    fullWidth
+                    multiline
+                    minRows={2}
+                    maxRows={4}
+                    size="small"
+                  />
+                  <Button
+                    variant="contained"
+                    startIcon={
+                      replying ? (
+                        <CircularProgress color="inherit" size={16} />
+                      ) : (
+                        <SendRounded />
+                      )
+                    }
+                    disabled={replying || !reply.trim()}
+                    onClick={() => void replyTicket()}
+                    sx={{ flexShrink: 0 }}
+                  >
+                    发送
+                  </Button>
+                </Stack>
+              )}
+            </XboardPanel>
+          )}
+        </Box>
       </Stack>
     </XboardPage>
   )

@@ -21,12 +21,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Outlet, useLocation, useNavigate } from 'react-router'
 
-import brandLogo from '@/assets/image/muacloud-logo.svg'
+import brandLogo from '@/assets/image/muacloud-icon.png'
 import { BaseErrorBoundary } from '@/components/base'
 import { LayoutItem } from '@/components/layout/layout-item'
 import { LayoutTraffic } from '@/components/layout/layout-traffic'
 import { NoticeManager } from '@/components/layout/notice-manager'
-import { UpdateButton } from '@/components/layout/update-button'
 import { WindowControls } from '@/components/layout/window-controller'
 import { CrispSupport } from '@/components/xboard/crisp-support'
 import { XboardAnnouncementDialog } from '@/components/xboard/xboard-announcement-dialog'
@@ -51,8 +50,6 @@ import { navItems } from './_nav-items'
 
 import 'dayjs/locale/ru'
 import 'dayjs/locale/zh-cn'
-
-export const portableFlag = false
 
 type NavItem = (typeof navItems)[number]
 
@@ -115,8 +112,14 @@ const SortableNavMenuItem = ({ item, label }: SortableNavMenuItemProps) => {
 dayjs.extend(relativeTime)
 
 const OS = getSystem()
-const AUTH_WINDOW_SIZE = new LogicalSize(520, 560)
-const AUTH_WINDOW_MIN_SIZE = new LogicalSize(520, 520)
+// Screen dimensions and LogicalSize both use logical pixels. Keep a margin for
+// short work areas on high-DPI displays. Only the field list needs to scroll.
+const getAuthWindowSize = () =>
+  new LogicalSize(
+    Math.min(520, Math.max(320, (window.screen.availWidth || 552) - 32)),
+    Math.min(608, Math.max(340, (window.screen.availHeight || 648) - 40)),
+  )
+const AUTH_WINDOW_MIN_SIZE = new LogicalSize(320, 340)
 const APP_WINDOW_SIZE = new LogicalSize(940, 700)
 const APP_WINDOW_MIN_SIZE = new LogicalSize(860, 620)
 
@@ -293,7 +296,7 @@ const Layout = () => {
           await currentWindow.setShadow(false).catch(() => undefined)
           await currentWindow.setResizable(false)
           await currentWindow.setMinSize(AUTH_WINDOW_MIN_SIZE)
-          await currentWindow.setSize(AUTH_WINDOW_SIZE)
+          await currentWindow.setSize(getAuthWindowSize())
           await currentWindow.center()
         } else {
           await currentWindow.setShadow(true).catch(() => undefined)
@@ -413,20 +416,11 @@ const Layout = () => {
         >
           {shouldShowAppShell && (
             <div className="layout-content__left">
-              <div className="the-logo" data-tauri-drag-region="false">
-                <div
-                  data-tauri-drag-region="true"
-                  style={{
-                    minHeight: '44px',
-                    minWidth: 0,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'flex-start',
-                  }}
-                >
-                  <img src={brandLogo} alt="" className="brand-logo" />
-                </div>
-                <UpdateButton className="the-newbtn" />
+              <div className="the-logo" data-tauri-drag-region="true">
+                <img src={brandLogo} alt="" className="brand-logo" />
+                <span className="brand-text">
+                  {remote.remoteConfig.APP_NAME || 'MuaCloud'}
+                </span>
               </div>
 
               {menuUnlocked && (

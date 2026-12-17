@@ -1,3 +1,7 @@
+import { invoke } from '@tauri-apps/api/core'
+
+import { isTauriRuntime } from '@/utils/tauri'
+
 const STORAGE_KEY = 'muacloud.remembered-login.v1'
 const KEY_STORAGE_KEY = 'muacloud.remembered-login-key.v1'
 
@@ -6,97 +10,99 @@ export interface RememberedLogin {
   password: string
 }
 
-interface StoredRememberedLogin {
-  version: 1
-  iv: string
-  data: string
-}
+export const supportsRememberedLogin = () =>
+  isTauriRuntime() && (OS_PLATFORM === 'darwin' || OS_PLATFORM === 'win32')
 
-const toBase64 = (bytes: Uint8Array) =>
-  btoa(String.fromCharCode(...Array.from(bytes)))
-
-const fromBase64 = (value: string) =>
-  Uint8Array.from(atob(value), (char) => char.charCodeAt(0))
-
-const getCrypto = () => globalThis.crypto
-
-const getKeyBytes = () => {
-  const existing = localStorage.getItem(KEY_STORAGE_KEY)
-  if (existing) return fromBase64(existing)
-
-  const bytes = new Uint8Array(32)
-  getCrypto().getRandomValues(bytes)
-  localStorage.setItem(KEY_STORAGE_KEY, toBase64(bytes))
-  return bytes
-}
-
-const importStorageKey = async (usage: KeyUsage[]) => {
-  const subtle = getCrypto()?.subtle
-  if (!subtle) throw new Error('Secure password storage is not available')
-
-  return subtle.importKey('raw', getKeyBytes(), 'AES-GCM', false, usage)
-}
-
-export const clearRememberedLogin = () => {
+const removeLegacyLogin = () => {
   localStorage.removeItem(STORAGE_KEY)
+  localStorage.removeItem(KEY_STORAGE_KEY)
 }
 
-export const saveRememberedLogin = async (email: string, password: string) => {
-  const normalizedEmail = email.trim()
-  if (!normalizedEmail || !password) {
-    clearRememberedLogin()
-    return
+const parseLogin = (value: string): RememberedLogin => {
+  const { email, password } = JSON.parse(value)
+  if (
+    typeof email !== 'string' ||
+    !email.trim() ||
+    typeof password !== 'string' ||
+    !password
+  ) {
+    throw new Error('Invalid saved login')
   }
+  return { email: email.trim(), password }
+}
 
-  const subtle = getCrypto()?.subtle
-  if (!subtle) throw new Error('Secure password storage is not available')
-
-  const iv = new Uint8Array(12)
-  getCrypto().getRandomValues(iv)
-  const key = await importStorageKey(['encrypt'])
-  const data = new TextEncoder().encode(
-    JSON.stringify({ email: normalizedEmail, password }),
+// Read-only compatibility with v1. Never create another browser storage key.
+const readLegacyLogin = async () => {
+  const value = localStorage.getItem(STORAGE_KEY)
+  const rawKey = localStorage.getItem(KEY_STORAGE_KEY)
+  if (!value || !rawKey) return null
+  const payload = JSON.parse(value)
+  if (payload.version !== 1 || !payload.iv || !payload.data) return null
+  const decode = (input: string) =>
+    Uint8Array.from(atob(input), (char) => char.charCodeAt(0))
+  const key = await crypto.subtle.importKey(
+    'raw',
+    decode(rawKey),
+    'AES-GCM',
+    false,
+    ['decrypt'],
   )
-  const encrypted = await subtle.encrypt({ name: 'AES-GCM', iv }, key, data)
-
-  const payload: StoredRememberedLogin = {
-    version: 1,
-    iv: toBase64(iv),
-    data: toBase64(new Uint8Array(encrypted)),
-  }
-
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(payload))
+  const bytes = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: decode(payload.iv) },
+    key,
+    decode(payload.data),
+  )
+  return parseLogin(new TextDecoder().decode(bytes))
 }
 
-export const readRememberedLogin =
-  async (): Promise<RememberedLogin | null> => {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return null
+// Serialize migration, checkbox changes and login completion so a delayed write
+// cannot restore a password after the user has unchecked "remember".
+let queue = Promise.resolve()
+function run<T>(action: () => Promise<T>) {
+  const task = queue.then(action)
+  queue = task.then(
+    () => {},
+    () => {},
+  )
+  return task
+}
 
-    try {
-      const payload = JSON.parse(raw) as StoredRememberedLogin
-      if (payload.version !== 1 || !payload.iv || !payload.data) {
-        clearRememberedLogin()
-        return null
-      }
+const store = async (login: RememberedLogin) => {
+  await invoke('remembered_login', {
+    operation: { save: JSON.stringify(login) },
+  })
+  removeLegacyLogin()
+}
 
-      const subtle = getCrypto()?.subtle
-      if (!subtle) return null
-
-      const key = await importStorageKey(['decrypt'])
-      const decrypted = await subtle.decrypt(
-        { name: 'AES-GCM', iv: fromBase64(payload.iv) },
-        key,
-        fromBase64(payload.data),
-      )
-      const remembered = JSON.parse(
-        new TextDecoder().decode(decrypted),
-      ) as RememberedLogin
-
-      if (!remembered.email || !remembered.password) return null
-      return remembered
-    } catch {
-      clearRememberedLogin()
-      return null
+export const clearRememberedLogin = () =>
+  run(async () => {
+    removeLegacyLogin()
+    if (supportsRememberedLogin()) {
+      await invoke('remembered_login', { operation: 'clear' })
     }
-  }
+  })
+
+export const saveRememberedLogin = (email: string, password: string) => {
+  if (!email.trim() || !password) return clearRememberedLogin()
+  return run(async () => {
+    if (!supportsRememberedLogin())
+      throw new Error('Credential store unavailable')
+    await store({ email: email.trim(), password })
+  })
+}
+
+export const readRememberedLogin = () =>
+  run(async () => {
+    if (!supportsRememberedLogin()) return null
+    const saved = await invoke<string | null>('remembered_login', {
+      operation: 'read',
+    })
+    if (saved) {
+      const login = parseLogin(saved)
+      removeLegacyLogin()
+      return login
+    }
+    const legacy = await readLegacyLogin()
+    if (legacy) await store(legacy)
+    return legacy
+  })

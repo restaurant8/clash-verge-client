@@ -387,14 +387,20 @@ impl CoreManager {
         );
         self.stop_core_by_sidecar();
 
-        complete_handoff(self.start_core_by_service(), self.start_core_by_sidecar(), async {
-            self.set_running_mode(RunningMode::NotRunning);
-            self.handle_unavailable_core_inner(true).await;
-            Handle::notice_message(
-                "set_config::error",
-                "服务和备用内核均启动失败，网卡代理已关闭，请重新连接",
-            );
-        })
+        // Keep the combined launch and cleanup futures off the watcher's stack.
+        // Allocate only once the service is ready, not on every readiness poll.
+        Box::pin(complete_handoff(
+            self.start_core_by_service(),
+            self.start_core_by_sidecar(),
+            async {
+                self.set_running_mode(RunningMode::NotRunning);
+                self.handle_unavailable_core_inner(true).await;
+                Handle::notice_message(
+                    "set_config::error",
+                    "服务和备用内核均启动失败，网卡代理已关闭，请重新连接",
+                );
+            },
+        ))
         .await;
         self.after_core_process();
         HandoffOutcome::Done

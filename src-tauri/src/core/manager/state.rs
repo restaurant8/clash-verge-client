@@ -93,7 +93,7 @@ impl CoreManager {
         let pid = child.pid();
         logging!(trace, Type::Core, "Sidecar started with PID: {}", pid);
 
-        self.set_running_child_sidecar(child);
+        let identity = self.set_running_child_sidecar(child);
         self.set_running_mode(RunningMode::Sidecar);
 
         AsyncHandler::spawn(|| async move {
@@ -114,7 +114,7 @@ impl CoreManager {
                             CompactString::from("Process terminated")
                         };
                         Logger::global().writer_sidecar_log(Level::Info, &message);
-                        CLASH_LOGGER.clear_logs().await;
+                        Self::on_sidecar_exit(identity);
                         break;
                     }
                     _ => {}
@@ -123,6 +123,58 @@ impl CoreManager {
         });
 
         Ok(())
+    }
+
+    // A weak reference identifies this child even if its PID is reused. It
+    // also lets an intentional stop take exclusive ownership of the handle.
+    fn on_sidecar_exit(identity: std::sync::Weak<tauri_plugin_shell::process::CommandChild>) {
+        AsyncHandler::spawn(|| async move {
+            let manager = Self::global();
+            let _patch = crate::feat::VERGE_PATCH_LOCK.lock().await;
+            let _life = manager.lifecycle_lock.lock().await;
+            let current = manager.state.load().child_sidecar.load_full();
+            if !matches!(*manager.get_running_mode(), RunningMode::Sidecar)
+                || !is_current_child(&identity, current.as_ref())
+            {
+                return;
+            }
+            drop(current);
+            manager.take_child_sidecar();
+            #[cfg(target_os = "windows")]
+            manager.set_job_handle(None);
+            manager.set_running_mode(RunningMode::NotRunning);
+            manager.after_core_process();
+            CLASH_LOGGER.clear_logs().await;
+            if handle::Handle::global().is_exiting() {
+                return;
+            }
+
+            let sys = crate::core::sysopt::Sysopt::global();
+            if let Err(err) = sys.reset_sysproxy().await {
+                logging!(warn, Type::Core, "异常退出后系统代理清理失败: {err}");
+            }
+            // Limit crash loops. A subsequent user-initiated connection can
+            // always retry after the core has been marked NotRunning.
+            if manager
+                .last_recovery
+                .load()
+                .as_ref()
+                .is_none_or(|time| time.elapsed().as_secs() >= 60)
+            {
+                manager
+                    .last_recovery
+                    .store(Some(std::sync::Arc::new(std::time::Instant::now())));
+                if manager.start_core_inner().await.is_ok() {
+                    if let Err(err) = manager.init_proxy_after_start().await {
+                        handle::Handle::notice_message("set_config::error", format!("代理恢复失败：{err}"));
+                    }
+                    handle::Handle::refresh_clash();
+                    return;
+                }
+            }
+            manager.handle_unavailable_core().await;
+            handle::Handle::notice_message("set_config::error", "内核意外退出，请重新连接");
+        });
     }
 
     pub(super) fn stop_core_by_sidecar(&self) {
@@ -204,6 +256,26 @@ impl CoreManager {
         }
         service::stop_core_by_service().await?;
         Ok(())
+    }
+}
+
+fn is_current_child<T>(identity: &std::sync::Weak<T>, current: Option<&std::sync::Arc<T>>) -> bool {
+    current.is_some_and(|child| identity.ptr_eq(&std::sync::Arc::downgrade(child)))
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::is_current_child;
+    use std::sync::Arc;
+
+    #[test]
+    fn delayed_exit_cannot_remove_a_replacement_with_the_same_pid() {
+        let original = Arc::new(42);
+        let id = Arc::downgrade(&original);
+        assert!(is_current_child(&id, Some(&original)));
+        drop(original);
+        assert!(!is_current_child(&id, None));
+        assert!(!is_current_child(&id, Some(&Arc::new(42))));
     }
 }
 

@@ -1,30 +1,22 @@
-import { execSync } from 'child_process'
-import { createHash } from 'crypto'
-import fs from 'fs'
-import fsp from 'fs/promises'
-import path from 'path'
-import zlib from 'zlib'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import path from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import zlib from 'node:zlib'
 
 import AdmZip from 'adm-zip'
-import { glob } from 'glob'
 import { HttpsProxyAgent } from 'https-proxy-agent'
 import { extract } from 'tar'
 
-import { log_debug, log_error, log_info, log_success } from './utils.mjs'
+import { log_debug, log_error, log_success } from './utils.mjs'
 
-/**
- * Prebuild script with optimization features:
- * 1. Skip downloading mihomo core if it already exists (unless --force is used)
- * 2. Cache version information for 1 hour to avoid repeated version checks
- * 3. Use file hash to detect changes and skip unnecessary chmod/copy operations
- * 4. Use --force or -f flag to force re-download and update all resources
- *
- */
-
+// Check upstream versions on every run. Only reuse verified local binaries.
+// Pass --force or -f to bypass all file caches.
 const cwd = process.cwd()
 const TEMP_DIR = path.join(cwd, 'node_modules/.verge')
 const FORCE = process.argv.includes('--force') || process.argv.includes('-f')
-const VERSION_CACHE_FILE = path.join(TEMP_DIR, '.version_cache.json')
 const HASH_CACHE_FILE = path.join(TEMP_DIR, '.hash_cache.json')
 
 const PLATFORM_MAP = {
@@ -54,61 +46,23 @@ const ARCH_MAP = {
   'loongarch64-unknown-linux-gnu': 'loong64',
 }
 
-const arg1 = process.argv.slice(2)[0]
-const arg2 = process.argv.slice(2)[1]
-const target = arg1 === '--force' || arg1 === '-f' ? arg2 : arg1
-const { platform, arch } = target
-  ? { platform: PLATFORM_MAP[target], arch: ARCH_MAP[target] }
-  : process
-
-const SIDECAR_HOST = target
-  ? target
-  : execSync('rustc -vV')
-      .toString()
-      .match(/(?<=host: ).+(?=\s*)/g)[0]
+const target =
+  process.argv.slice(2).find((arg) => arg !== '--force' && arg !== '-f') ||
+  process.env.CARGO_BUILD_TARGET
+const SIDECAR_HOST =
+  target ||
+  execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(
+    /^host:\s*(\S+)/m,
+  )?.[1]
+const platform = PLATFORM_MAP[SIDECAR_HOST]
+const arch = ARCH_MAP[SIDECAR_HOST]
+if (!platform || !arch)
+  throw new Error(`Unsupported Rust target: ${SIDECAR_HOST}`)
 
 const RESOURCES_DIR = path.join(cwd, 'src-tauri', 'resources')
 const SIDECAR_DIR = path.join(cwd, 'src-tauri', 'sidecar')
 // Linux service binaries are bundled as externalBin sidecars (see tauri.linux.conf.json)
 const SERVICE_DIR = platform === 'linux' ? SIDECAR_DIR : RESOURCES_DIR
-
-// =======================
-// Version Cache
-// =======================
-async function loadVersionCache() {
-  try {
-    if (fs.existsSync(VERSION_CACHE_FILE)) {
-      const data = await fsp.readFile(VERSION_CACHE_FILE, 'utf-8')
-      return JSON.parse(data)
-    }
-  } catch (err) {
-    log_debug('Failed to load version cache:', err.message)
-  }
-  return {}
-}
-async function saveVersionCache(cache) {
-  try {
-    await fsp.mkdir(TEMP_DIR, { recursive: true })
-    await fsp.writeFile(VERSION_CACHE_FILE, JSON.stringify(cache, null, 2))
-    log_debug('Version cache saved')
-  } catch (err) {
-    log_debug('Failed to save version cache:', err.message)
-  }
-}
-async function getCachedVersion(key) {
-  const cache = await loadVersionCache()
-  const cached = cache[key]
-  if (cached && Date.now() - cached.timestamp < 3600000) {
-    log_info(`Using cached version for ${key}: ${cached.version}`)
-    return cached.version
-  }
-  return null
-}
-async function setCachedVersion(key, version) {
-  const cache = await loadVersionCache()
-  cache[key] = { version, timestamp: Date.now() }
-  await saveVersionCache(cache)
-}
 
 // =======================
 // Hash Cache & File Hash
@@ -119,7 +73,7 @@ async function calculateFileHash(filePath) {
     const hashSum = createHash('sha256')
     hashSum.update(fileBuffer)
     return hashSum.digest('hex')
-  } catch (ignoreErr) {
+  } catch {
     return null
   }
 }
@@ -172,12 +126,10 @@ async function updateHashCache(targetPath) {
 const META_ALPHA_VERSION_URL =
   'https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha/version.txt'
 const META_ALPHA_URL_PREFIX = `https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha`
-let META_ALPHA_VERSION
 
 const META_VERSION_URL =
   'https://github.com/MetaCubeX/mihomo/releases/latest/download/version.txt'
 const META_URL_PREFIX = `https://github.com/MetaCubeX/mihomo/releases/download`
-let META_VERSION
 
 const META_ALPHA_MAP = {
   'win32-x64': 'mihomo-windows-amd64-v2',
@@ -210,14 +162,7 @@ const META_MAP = {
 // =======================
 // Fetch latest versions
 // =======================
-async function getLatestAlphaVersion() {
-  if (!FORCE) {
-    const cached = await getCachedVersion('META_ALPHA_VERSION')
-    if (cached) {
-      META_ALPHA_VERSION = cached
-      return
-    }
-  }
+function proxyOptions() {
   const options = {}
   const httpProxy =
     process.env.HTTP_PROXY ||
@@ -226,54 +171,18 @@ async function getLatestAlphaVersion() {
     process.env.https_proxy
   if (httpProxy) options.agent = new HttpsProxyAgent(httpProxy)
 
-  try {
-    const response = await fetch(META_ALPHA_VERSION_URL, {
-      ...options,
-      method: 'GET',
-    })
-    if (!response.ok)
-      throw new Error(
-        `Failed to fetch ${META_ALPHA_VERSION_URL}: ${response.status}`,
-      )
-    META_ALPHA_VERSION = (await response.text()).trim()
-    log_info(`Latest alpha version: ${META_ALPHA_VERSION}`)
-    await setCachedVersion('META_ALPHA_VERSION', META_ALPHA_VERSION)
-  } catch (err) {
-    log_error('Error fetching latest alpha version:', err.message)
-    process.exit(1)
-  }
+  return options
 }
 
-async function getLatestReleaseVersion() {
-  if (!FORCE) {
-    const cached = await getCachedVersion('META_VERSION')
-    if (cached) {
-      META_VERSION = cached
-      return
-    }
+async function latestVersion(url) {
+  const response = await fetch(url, proxyOptions())
+  if (!response.ok)
+    throw new Error(`Failed to fetch ${url}: ${response.status}`)
+  const version = (await response.text()).trim()
+  if (!/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(version)) {
+    throw new Error(`Invalid version returned by ${url}`)
   }
-  const options = {}
-  const httpProxy =
-    process.env.HTTP_PROXY ||
-    process.env.http_proxy ||
-    process.env.HTTPS_PROXY ||
-    process.env.https_proxy
-  if (httpProxy) options.agent = new HttpsProxyAgent(httpProxy)
-
-  try {
-    const response = await fetch(META_VERSION_URL, {
-      ...options,
-      method: 'GET',
-    })
-    if (!response.ok)
-      throw new Error(`Failed to fetch ${META_VERSION_URL}: ${response.status}`)
-    META_VERSION = (await response.text()).trim()
-    log_info(`Latest release version: ${META_VERSION}`)
-    await setCachedVersion('META_VERSION', META_VERSION)
-  } catch (err) {
-    log_error('Error fetching latest release version:', err.message)
-    process.exit(1)
-  }
+  return version
 }
 
 // =======================
@@ -289,29 +198,31 @@ if (!META_ALPHA_MAP[`${platform}-${arch}`]) {
 // =======================
 // Build meta objects
 // =======================
-function clashMetaAlpha() {
+function clashMetaAlpha(version) {
   const name = META_ALPHA_MAP[`${platform}-${arch}`]
   const isWin = platform === 'win32'
   const urlExt = isWin ? 'zip' : 'gz'
   return {
     name: 'muacloud-mihomo-alpha',
+    version,
     targetFile: `muacloud-mihomo-alpha-${SIDECAR_HOST}${isWin ? '.exe' : ''}`,
     exeFile: `${name}${isWin ? '.exe' : ''}`,
-    zipFile: `${name}-${META_ALPHA_VERSION}.${urlExt}`,
-    downloadURL: `${META_ALPHA_URL_PREFIX}/${name}-${META_ALPHA_VERSION}.${urlExt}`,
+    zipFile: `${name}-${version}.${urlExt}`,
+    downloadURL: `${META_ALPHA_URL_PREFIX}/${name}-${version}.${urlExt}`,
   }
 }
 
-function clashMeta() {
+function clashMeta(version) {
   const name = META_MAP[`${platform}-${arch}`]
   const isWin = platform === 'win32'
   const urlExt = isWin ? 'zip' : 'gz'
   return {
     name: 'muacloud-mihomo',
+    version,
     targetFile: `muacloud-mihomo-${SIDECAR_HOST}${isWin ? '.exe' : ''}`,
     exeFile: `${name}${isWin ? '.exe' : ''}`,
-    zipFile: `${name}-${META_VERSION}.${urlExt}`,
-    downloadURL: `${META_URL_PREFIX}/${META_VERSION}/${name}-${META_VERSION}.${urlExt}`,
+    zipFile: `${name}-${version}.${urlExt}`,
+    downloadURL: `${META_URL_PREFIX}/${version}/${name}-${version}.${urlExt}`,
   }
 }
 
@@ -319,16 +230,8 @@ function clashMeta() {
 // download helper (增强：status + magic bytes)
 // =======================
 async function downloadFile(url, outPath) {
-  const options = {}
-  const httpProxy =
-    process.env.HTTP_PROXY ||
-    process.env.http_proxy ||
-    process.env.HTTPS_PROXY ||
-    process.env.https_proxy
-  if (httpProxy) options.agent = new HttpsProxyAgent(httpProxy)
-
   const response = await fetch(url, {
-    ...options,
+    ...proxyOptions(),
     method: 'GET',
     headers: { 'Content-Type': 'application/octet-stream' },
   })
@@ -368,91 +271,75 @@ async function downloadFile(url, outPath) {
 // resolveSidecar (支持 zip / tgz / gz)
 // =======================
 async function resolveSidecar(binInfo) {
-  const { name, targetFile, zipFile, exeFile, downloadURL } = binInfo
+  const { name, version, targetFile, zipFile, exeFile, downloadURL } = binInfo
   const sidecarPath = path.join(SIDECAR_DIR, targetFile)
+  const stamp = path.join(TEMP_DIR, `${targetFile}.json`)
   await fsp.mkdir(SIDECAR_DIR, { recursive: true })
+  await fsp.mkdir(TEMP_DIR, { recursive: true })
 
-  if (!FORCE && fs.existsSync(sidecarPath)) {
-    log_success(`"${name}" already exists, skipping download`)
-    return
+  if (!FORCE) {
+    const cache = await fsp
+      .readFile(stamp, 'utf8')
+      .then(JSON.parse)
+      .catch(() => null)
+    if (
+      cache?.target === SIDECAR_HOST &&
+      cache.version === version &&
+      cache.url === downloadURL &&
+      cache.sha256 &&
+      cache.sha256 === (await calculateFileHash(sidecarPath))
+    ) {
+      if (platform !== 'win32') await fsp.chmod(sidecarPath, 0o755)
+      log_success(`Verified ${name} ${version} (${SIDECAR_HOST})`)
+      return
+    }
   }
 
-  const tempDir = path.join(TEMP_DIR, name)
-  const tempZip = path.join(tempDir, zipFile)
-  const tempExe = path.join(tempDir, exeFile)
-  await fsp.mkdir(tempDir, { recursive: true })
-
+  // Stage the download next to its destination. Never reuse an interrupted
+  // download or replace a working binary until extraction has succeeded.
+  const tempDir = await fsp.mkdtemp(path.join(SIDECAR_DIR, '.prebuild-'))
+  const archive = path.join(tempDir, zipFile)
+  let binary = path.join(tempDir, exeFile)
   try {
-    if (!fs.existsSync(tempZip)) {
-      await downloadFile(downloadURL, tempZip)
-    }
-
-    if (zipFile.endsWith('.zip')) {
-      const zip = new AdmZip(tempZip)
-      zip.getEntries().forEach((entry) => {
-        log_debug(`"${name}" entry: ${entry.entryName}`)
-      })
-      zip.extractAllTo(tempDir, true)
-      // 尝试按 exeFile 重命名，否则找第一个可执行文件
-      if (fs.existsSync(tempExe)) {
-        await fsp.rename(tempExe, sidecarPath)
-      } else {
-        // 搜索候选
-        const files = await fsp.readdir(tempDir)
-        const candidate = files.find(
-          (f) =>
-            f === path.basename(exeFile) ||
-            f.endsWith('.exe') ||
-            !f.includes('.'),
+    await downloadFile(downloadURL, archive)
+    if (zipFile.endsWith('.zip') || zipFile.endsWith('.tgz')) {
+      if (zipFile.endsWith('.zip'))
+        new AdmZip(archive).extractAllTo(tempDir, true)
+      else await extract({ cwd: tempDir, file: archive })
+      if (!fs.existsSync(binary)) {
+        const candidates = (await fsp.readdir(tempDir)).filter((entry) =>
+          platform === 'win32' ? entry.endsWith('.exe') : !entry.includes('.'),
         )
-        if (!candidate)
-          throw new Error(`Expected binary not found in ${tempDir}`)
-        await fsp.rename(path.join(tempDir, candidate), sidecarPath)
+        if (candidates.length !== 1)
+          throw new Error(`Expected a single binary for ${name}`)
+        binary = path.join(tempDir, candidates[0])
       }
-      if (platform !== 'win32') execSync(`chmod 755 ${sidecarPath}`)
-      log_success(`unzip finished: "${name}"`)
-    } else if (zipFile.endsWith('.tgz')) {
-      await extract({ cwd: tempDir, file: tempZip })
-      const files = await fsp.readdir(tempDir)
-      log_debug(`"${name}" extracted files:`, files)
-      // 优先寻找给定 exeFile 或已知前缀
-      let extracted = files.find(
-        (f) =>
-          f === path.basename(exeFile) ||
-          f.startsWith('虚空终端-') ||
-          !f.includes('.'),
-      )
-      if (!extracted) extracted = files[0]
-      if (!extracted) throw new Error(`Expected file not found in ${tempDir}`)
-      await fsp.rename(path.join(tempDir, extracted), sidecarPath)
-      execSync(`chmod 755 ${sidecarPath}`)
-      log_success(`tgz processed: "${name}"`)
     } else {
-      // .gz
-      const readStream = fs.createReadStream(tempZip)
-      const writeStream = fs.createWriteStream(sidecarPath)
-      await new Promise((resolve, reject) => {
-        readStream
-          .pipe(zlib.createGunzip())
-          .on('error', (e) => {
-            log_error(`gunzip error for ${name}:`, e.message)
-            reject(e)
-          })
-          .pipe(writeStream)
-          .on('finish', () => {
-            if (platform !== 'win32') execSync(`chmod 755 ${sidecarPath}`)
-            resolve()
-          })
-          .on('error', (e) => {
-            log_error(`write stream error for ${name}:`, e.message)
-            reject(e)
-          })
-      })
-      log_success(`gz binary processed: "${name}"`)
+      await pipeline(
+        fs.createReadStream(archive),
+        zlib.createGunzip(),
+        fs.createWriteStream(binary),
+      )
     }
-  } catch (err) {
-    await fsp.rm(sidecarPath, { recursive: true, force: true })
-    throw err
+    const stat = await fsp.lstat(binary)
+    if (!stat.isFile() || !stat.size)
+      throw new Error(`Invalid binary for ${name}`)
+    const sha256 = await calculateFileHash(binary)
+    if (!sha256) throw new Error(`Could not hash ${name}`)
+    if (platform !== 'win32') await fsp.chmod(binary, 0o755)
+    await fsp.rename(binary, sidecarPath)
+    await fsp.writeFile(
+      stamp,
+      JSON.stringify({
+        target: SIDECAR_HOST,
+        version,
+        url: downloadURL,
+        sha256,
+      }),
+    )
+    log_success(
+      `Installed ${name} ${version} (${SIDECAR_HOST}) SHA-256 ${sha256}`,
+    )
   } finally {
     await fsp.rm(tempDir, { recursive: true, force: true })
   }
@@ -511,9 +398,9 @@ const resolvePlugin = async () => {
       await downloadFile(url, tempZip)
     }
     const zip = new AdmZip(tempZip)
-    zip
-      .getEntries()
-      .forEach((entry) => log_debug(`"SimpleSC" entry`, entry.entryName))
+    for (const entry of zip.getEntries()) {
+      log_debug('"SimpleSC" entry', entry.entryName)
+    }
     zip.extractAllTo(tempDir, true)
     if (fs.existsSync(tempDll)) {
       await fsp.cp(tempDll, pluginPath, { recursive: true, force: true })
@@ -537,42 +424,6 @@ const resolvePlugin = async () => {
   }
 }
 
-// service chmod (保留并使用 glob)
-const resolveServicePermission = async () => {
-  const serviceExecutables = [
-    'muacloud-service*',
-    'muacloud-service-install*',
-    'muacloud-service-uninstall*',
-  ]
-  const hashCache = await loadHashCache()
-  let hasChanges = false
-
-  for (const f of serviceExecutables) {
-    const files = glob.sync(path.join(SERVICE_DIR, f))
-    for (const filePath of files) {
-      if (fs.existsSync(filePath)) {
-        const currentHash = await calculateFileHash(filePath)
-        const cacheKey = `${filePath}_chmod`
-        if (!FORCE && hashCache[cacheKey] === currentHash) {
-          continue
-        }
-        try {
-          execSync(`chmod 755 ${filePath}`)
-          log_success(`chmod finished: "${filePath}"`)
-        } catch (e) {
-          log_error(`chmod failed for ${filePath}:`, e.message)
-        }
-        hashCache[cacheKey] = currentHash
-        hasChanges = true
-      }
-    }
-  }
-
-  if (hasChanges) {
-    await saveHashCache(hashCache)
-  }
-}
-
 // =======================
 // Other resource resolvers (service, mmdb, geosite, geoip, enableLoopback)
 // =======================
@@ -584,7 +435,7 @@ const SERVICE_BINARIES = [
 
 function serviceFileInfo(name) {
   const ext = platform === 'win32' ? '.exe' : ''
-  const suffix = platform === 'linux' ? '-' + SIDECAR_HOST : ''
+  const suffix = platform === 'linux' ? `-${SIDECAR_HOST}` : ''
   return {
     sourceFile: `${name}${ext}`,
     targetFile: `${name}${suffix}${ext}`,
@@ -600,31 +451,60 @@ async function resolveServiceBundle() {
     }
   })
 
-  if (!FORCE && files.every(({ targetPath }) => fs.existsSync(targetPath))) {
-    log_success('"muacloud-service-ipc" already exists, skipping build')
-    return
-  }
-
-  const targetArg = target ? ` --target ${SIDECAR_HOST}` : ''
-  execSync(
-    `cargo build -p clash_verge_service_ipc --features standalone --bins --release${targetArg}`,
-    { stdio: 'inherit' },
+  // Always ask Cargo to check the workspace, lockfile, features and target.
+  // The reported executable paths work with custom target directories too.
+  const report = execFileSync(
+    'cargo',
+    [
+      'build',
+      '-p',
+      'clash_verge_service_ipc',
+      '--features',
+      'standalone',
+      '--bins',
+      '--release',
+      '--message-format=json-render-diagnostics',
+      ...(target ? ['--target', SIDECAR_HOST] : []),
+    ],
+    {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'inherit'],
+      maxBuffer: 32 * 1024 * 1024,
+    },
   )
-  const releaseDir = target
-    ? path.join(cwd, 'target', SIDECAR_HOST, 'release')
-    : path.join(cwd, 'target', 'release')
-  await fsp.mkdir(SERVICE_DIR, { recursive: true })
-
-  for (const { sourceFile, targetFile, targetPath } of files) {
-    const builtFile = path.join(releaseDir, sourceFile)
-    if (!fs.existsSync(builtFile)) {
-      throw new Error(`Expected built service binary ${sourceFile} not found`)
+  const artifacts = new Map()
+  for (const line of report.split(/\r?\n/)) {
+    if (!line.startsWith('{')) continue
+    const item = JSON.parse(line)
+    if (
+      item.reason === 'compiler-artifact' &&
+      item.target?.kind?.includes('bin') &&
+      item.executable
+    ) {
+      artifacts.set(item.target.name, item.executable)
     }
-
-    await fsp.copyFile(builtFile, targetPath)
+  }
+  await fsp.mkdir(SERVICE_DIR, { recursive: true })
+  for (const { sourceFile, targetFile, targetPath } of files) {
+    const builtFile = artifacts.get(path.parse(sourceFile).name)
+    if (
+      !builtFile ||
+      path.basename(builtFile) !== sourceFile ||
+      !(await fsp.stat(builtFile)).size
+    ) {
+      throw new Error(
+        `Expected service binary ${sourceFile} missing from Cargo build`,
+      )
+    }
+    const sha256 = await calculateFileHash(builtFile)
+    if (!sha256) throw new Error(`Could not hash ${sourceFile}`)
+    if (FORCE || sha256 !== (await calculateFileHash(targetPath))) {
+      await fsp.copyFile(builtFile, targetPath)
+      if (sha256 !== (await calculateFileHash(targetPath)))
+        throw new Error(`Copy failed for ${targetFile}`)
+    }
     if (platform !== 'win32') await fsp.chmod(targetPath, 0o755)
-    await updateHashCache(targetPath)
-    log_success(`Built service file: ${targetFile}`)
+    log_success(`Verified ${targetFile} (${SIDECAR_HOST}) SHA-256 ${sha256}`)
   }
 
   log_success('muacloud service bundle finished')
@@ -668,14 +548,18 @@ const resolveUnSetDnsScript = () =>
 const tasks = [
   {
     name: 'muacloud-mihomo-alpha',
-    func: () =>
-      getLatestAlphaVersion().then(() => resolveSidecar(clashMetaAlpha())),
+    func: async () => {
+      const version = await latestVersion(META_ALPHA_VERSION_URL)
+      await resolveSidecar(clashMetaAlpha(version))
+    },
     retry: 5,
   },
   {
     name: 'muacloud-mihomo',
-    func: () =>
-      getLatestReleaseVersion().then(() => resolveSidecar(clashMeta())),
+    func: async () => {
+      const version = await latestVersion(META_VERSION_URL)
+      await resolveSidecar(clashMeta(version))
+    },
     retry: 5,
   },
   { name: 'plugin', func: resolvePlugin, retry: 5, winOnly: true },
@@ -688,12 +572,6 @@ const tasks = [
     func: resolveEnableLoopback,
     retry: 5,
     winOnly: true,
-  },
-  {
-    name: 'service_chmod',
-    func: resolveServicePermission,
-    retry: 5,
-    unixOnly: platform === 'linux' || platform === 'darwin',
   },
   {
     name: 'set_dns_script',
@@ -712,7 +590,6 @@ const tasks = [
 async function runTask() {
   const task = tasks.shift()
   if (!task) return
-  if (task.unixOnly && platform === 'win32') return runTask()
   if (task.winOnly && platform !== 'win32') return runTask()
   if (task.macosOnly && platform !== 'darwin') return runTask()
   if (task.linuxOnly && platform !== 'linux') return runTask()
@@ -729,4 +606,4 @@ async function runTask() {
   return runTask()
 }
 
-runTask()
+await runTask()

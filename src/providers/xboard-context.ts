@@ -13,6 +13,8 @@ export interface XboardContextValue {
   remote: XboardResolvedConfig
   client: XboardApiClient
   session: XboardSession | null
+  /** Changes on login or logout, even when the account is the same. */
+  sessionEpoch: number
   userInfo?: XboardRecord
   subscribeInfo?: XboardRecord
   servers: XboardRecord[]
@@ -37,7 +39,8 @@ export interface XboardContextValue {
   enterOfflineMode: () => void
   exitOfflineMode: () => void
   refreshRemoteConfig: (force?: boolean) => Promise<XboardResolvedConfig>
-  refreshAccount: () => Promise<void>
+  /** false if the account or subscription failed to sync, or the request was superseded. */
+  refreshAccount: () => Promise<boolean>
   loadPlans: (force?: boolean) => Promise<void>
   loadOrders: (force?: boolean) => Promise<void>
   loadTickets: (force?: boolean) => Promise<void>

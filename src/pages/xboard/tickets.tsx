@@ -23,13 +23,21 @@ import {
   Typography,
 } from '@mui/material'
 import { useLockFn } from 'ahooks'
-import { useEffect, useMemo, useState } from 'react'
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 
 import { XboardPage } from '@/components/xboard/xboard-page'
 import { XboardEmpty, XboardPanel } from '@/components/xboard/xboard-primitives'
 import { useXboard } from '@/providers/xboard-context'
 import { openWebUrl } from '@/services/cmds'
 import { formatDateTime } from '@/services/xboard/format'
+import type { XboardRecord } from '@/services/xboard/types'
 
 import { getId, listFrom } from './utils'
 
@@ -59,12 +67,12 @@ const normalizeUrl = (value: unknown) => {
   return /^https?:\/\//i.test(text) ? text : `https://${text}`
 }
 
-const ticketTitle = (ticket: any, index: number) =>
+const ticketTitle = (ticket: XboardRecord, index: number) =>
   String(ticket?.subject ?? ticket?.title ?? `工单 ${index + 1}`)
 
 const ticketDate = (value: unknown) => (value ? formatDateTime(value) : '-')
 
-const messageText = (item: any) =>
+const messageText = (item: XboardRecord) =>
   String(item?.message ?? item?.content ?? item?.text ?? JSON.stringify(item))
 
 const TicketsPage = () => {
@@ -82,7 +90,16 @@ const TicketsPage = () => {
   const [subject, setSubject] = useState('')
   const [level, setLevel] = useState('1')
   const [message, setMessage] = useState('')
-  const [reply, setReply] = useState('')
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [listFailed, setListFailed] = useState(false)
+  const [failedDetail, setFailedDetail] = useState('')
+  const mountedRef = useRef(false)
+  useLayoutEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const [feedback, setFeedback] = useState('')
   const [feedbackType, setFeedbackType] = useState<
     'success' | 'error' | 'info'
@@ -93,13 +110,13 @@ const TicketsPage = () => {
   const [openingOfficial, setOpeningOfficial] = useState(false)
   const [refreshingTickets, setRefreshingTickets] = useState(false)
 
-  const ticketMustWaitReply = Boolean(
+  const ticketMustWaitReply = [true, 1, '1', 'true'].includes(
     appConfig?.features?.ticket_must_wait_reply,
   )
 
   useEffect(() => {
-    void loadTickets()
-  }, [loadTickets])
+    if (session) void loadTickets().catch(() => setListFailed(true))
+  }, [session, loadTickets])
 
   const tickets = useMemo(
     () => resourceCache.tickets ?? [],
@@ -127,9 +144,17 @@ const TicketsPage = () => {
     normalizeUrl(remote.remoteConfig.APP_URL) ||
     remote.activeApiDomain
 
+  // The selected ticket can receive replies while a different ticket is open.
+  const openTicket = useEffectEvent((id: string) => {
+    if (!session || !id) return
+    void loadTicketDetail(id, true).then(
+      () => setFailedDetail((prev) => (prev === id ? '' : prev)),
+      () => setFailedDetail(id),
+    )
+  })
   useEffect(() => {
-    if (selectedId) void loadTicketDetail(selectedId)
-  }, [loadTicketDetail, selectedId])
+    openTicket(selectedId)
+  }, [selectedId])
 
   const selectedTicket = useMemo(
     () => tickets.find((ticket) => String(getId(ticket)) === selectedId),
@@ -138,6 +163,41 @@ const TicketsPage = () => {
 
   const selectedStatus = selectedTicket?.status ?? detail?.status
   const selectedClosed = String(selectedStatus ?? '0') === '1'
+
+  const messages: XboardRecord[] = listFrom(
+    detail?.message ?? detail?.messages ?? detail,
+  )
+  const reply = drafts[selectedId] ?? ''
+  const waiting =
+    ticketMustWaitReply &&
+    (detail?.last_reply_from != null
+      ? detail.last_reply_from === 'user'
+      : [true, 1, '1', 'true'].includes(messages.at(-1)?.is_me))
+  const detailFailed = Boolean(selectedId && failedDetail === selectedId)
+  const writing = creating || replying || closing
+
+  // Keep writes separate from follow-up reads. Retrying a failed refresh must
+  // never repeat the original submission.
+  const refresh = async (id: string) => {
+    const [list, conversation] = await Promise.allSettled([
+      loadTickets(true),
+      id ? loadTicketDetail(id, true) : Promise.resolve(),
+    ])
+    setListFailed(list.status === 'rejected')
+    if (id)
+      setFailedDetail((prev) =>
+        conversation.status === 'rejected' ? id : prev === id ? '' : prev,
+      )
+    return list.status === 'fulfilled' && conversation.status === 'fulfilled'
+  }
+
+  const afterWrite = async (success: string, id = '') => {
+    const synced = await refresh(id)
+    setFeedbackType(synced ? 'success' : 'info')
+    setFeedback(
+      synced ? success : `${success}，刷新失败。请刷新工单，无需重复提交。`,
+    )
+  }
 
   const createTicket = useLockFn(async () => {
     if (!session) return
@@ -152,9 +212,7 @@ const TicketsPage = () => {
       setComposing(false)
       setSubject('')
       setMessage('')
-      setFeedbackType('success')
-      setFeedback('工单已提交')
-      await loadTickets(true)
+      await afterWrite('工单已提交')
     } catch (error) {
       setFeedbackType('error')
       setFeedback(error instanceof Error ? error.message : '提交工单失败')
@@ -164,21 +222,24 @@ const TicketsPage = () => {
   })
 
   const replyTicket = useLockFn(async () => {
-    if (!session || !selectedId) return
+    if (!session || !selectedId || !reply.trim() || waiting || selectedClosed)
+      return
+    const id = selectedId
+    const draft = reply
     setFeedback('')
     setReplying(true)
     try {
-      if (ticketMustWaitReply && detail?.last_reply_from === 'user') {
-        throw new Error('请等待回复后再继续追加消息')
-      }
       await client.replyTicket(session.authData, {
-        id: selectedId,
-        message: reply.trim(),
+        id,
+        message: draft.trim(),
       })
-      setReply('')
-      setFeedbackType('success')
-      setFeedback('回复已发送')
-      await loadTicketDetail(selectedId, true)
+      setDrafts((prev) => {
+        if (prev[id] !== draft) return prev
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+      await afterWrite(`回复已发送到工单 #${id}`, id)
     } catch (error) {
       setFeedbackType('error')
       setFeedback(error instanceof Error ? error.message : '回复失败')
@@ -193,10 +254,7 @@ const TicketsPage = () => {
     setClosing(true)
     try {
       await client.closeTicket(session.authData, { id: selectedId })
-      setFeedbackType('success')
-      setFeedback('工单已关闭')
-      await loadTickets(true)
-      await loadTicketDetail(selectedId, true)
+      await afterWrite(`工单 #${selectedId} 已关闭`, selectedId)
     } catch (error) {
       setFeedbackType('error')
       setFeedback(error instanceof Error ? error.message : '关闭工单失败')
@@ -208,7 +266,7 @@ const TicketsPage = () => {
   const refreshTickets = useLockFn(async () => {
     setRefreshingTickets(true)
     try {
-      await loadTickets(true)
+      if (await refresh(selectedId)) setFeedback('')
     } finally {
       setRefreshingTickets(false)
     }
@@ -219,25 +277,17 @@ const TicketsPage = () => {
     setOpeningOfficial(true)
     try {
       const quickUrl = await client.quickLoginUrl(session.authData, 'dashboard')
-      await openWebUrl(quickUrl || fallbackOfficialUrl)
+      if (mountedRef.current) await openWebUrl(quickUrl || fallbackOfficialUrl)
     } catch {
-      await openWebUrl(fallbackOfficialUrl)
+      if (mountedRef.current) await openWebUrl(fallbackOfficialUrl)
     } finally {
       setOpeningOfficial(false)
     }
   })
 
   const openOnlineSupport = () => {
-    const crisp = (window as any).$crisp
-    if (crisp?.push) {
-      crisp.push(['do', 'chat:show'])
-      crisp.push(['do', 'chat:open'])
-    }
+    window.dispatchEvent(new Event('muacloud:open-support'))
   }
-
-  const messages: any[] = listFrom(
-    detail?.message ?? detail?.messages ?? detail,
-  )
 
   if (!session) {
     return (
@@ -247,15 +297,15 @@ const TicketsPage = () => {
     )
   }
 
+  const loadingList = !resourceCache.tickets && !listFailed
   const showForm = composing || !selectedId
-  const waiting = ticketMustWaitReply && detail?.last_reply_from === 'user'
-  const refresh = (
+  const refreshButton = (
     <Tooltip title="刷新工单">
       <span>
         <IconButton
           aria-label="刷新工单"
           size="small"
-          disabled={refreshingTickets}
+          disabled={refreshingTickets || writing}
           onClick={() => void refreshTickets()}
         >
           {refreshingTickets ? (
@@ -315,6 +365,26 @@ const TicketsPage = () => {
       }
     >
       <Stack spacing={1.5}>
+        {(listFailed || detailFailed) && (
+          <Alert
+            severity="error"
+            action={
+              <Button
+                color="inherit"
+                size="small"
+                disabled={refreshingTickets || writing}
+                onClick={() => void refreshTickets()}
+              >
+                重试
+              </Button>
+            }
+          >
+            {listFailed ? '工单列表加载失败。' : '工单对话加载失败。'}
+            {(listFailed ? resourceCache.tickets : detail)
+              ? '显示的是上次加载的内容。'
+              : ''}
+          </Alert>
+        )}
         {feedback && (
           <Alert
             severity={feedbackType}
@@ -324,10 +394,17 @@ const TicketsPage = () => {
             {feedback}
           </Alert>
         )}
+        {loadingList && (
+          <CircularProgress
+            aria-label="正在加载工单"
+            size={24}
+            sx={{ alignSelf: 'center' }}
+          />
+        )}
         <Box
           sx={{
             '--ticket-height': 'clamp(400px, calc(100vh - 154px), 780px)',
-            display: 'grid',
+            display: loadingList ? 'none' : 'grid',
             gridTemplateColumns: selectedId
               ? {
                   xs: 'minmax(0,1fr)',
@@ -341,7 +418,7 @@ const TicketsPage = () => {
           {selectedId && (
             <XboardPanel
               title="我的工单"
-              action={refresh}
+              action={refreshButton}
               sx={{
                 p: 1.5,
                 display: 'flex',
@@ -456,7 +533,7 @@ const TicketsPage = () => {
                     返回对话
                   </Button>
                 ) : (
-                  refresh
+                  refreshButton
                 )
               }
             >
@@ -481,6 +558,7 @@ const TicketsPage = () => {
                   <TextField
                     label="问题标题"
                     placeholder="例如，连接后无法打开网页"
+                    disabled={creating}
                     value={subject}
                     onChange={(event) => setSubject(event.target.value)}
                     fullWidth
@@ -488,6 +566,7 @@ const TicketsPage = () => {
                   <TextField
                     select
                     label="优先级"
+                    disabled={creating}
                     value={level}
                     onChange={(event) => setLevel(event.target.value)}
                     fullWidth
@@ -500,6 +579,7 @@ const TicketsPage = () => {
                 <TextField
                   label="问题描述"
                   placeholder="你做了哪些操作？出现了什么提示？请勿填写密码或验证码。"
+                  disabled={creating}
                   value={message}
                   onChange={(event) => setMessage(event.target.value)}
                   fullWidth
@@ -516,7 +596,12 @@ const TicketsPage = () => {
                       <SendRounded />
                     )
                   }
-                  disabled={creating || !subject.trim() || !message.trim()}
+                  disabled={
+                    writing ||
+                    refreshingTickets ||
+                    !subject.trim() ||
+                    !message.trim()
+                  }
                   onClick={() => void createTicket()}
                   sx={{ alignSelf: 'flex-end', minHeight: 40 }}
                 >
@@ -564,7 +649,9 @@ const TicketsPage = () => {
                         <CloseRounded />
                       )
                     }
-                    disabled={closing}
+                    disabled={
+                      writing || refreshingTickets || detailFailed || listFailed
+                    }
                     onClick={() => void closeTicket()}
                     sx={{ flexShrink: 0 }}
                   >
@@ -654,7 +741,11 @@ const TicketsPage = () => {
                     color="text.secondary"
                     sx={{ m: 'auto' }}
                   >
-                    暂无对话内容
+                    {detailFailed
+                      ? '对话加载失败，请重试。'
+                      : detail
+                        ? '暂无对话内容'
+                        : '正在加载对话…'}
                   </Typography>
                 )}
               </Stack>
@@ -678,7 +769,10 @@ const TicketsPage = () => {
                   <TextField
                     label="回复"
                     value={reply}
-                    onChange={(event) => setReply(event.target.value)}
+                    onChange={(event) => {
+                      const value = event.target.value
+                      setDrafts((prev) => ({ ...prev, [selectedId]: value }))
+                    }}
                     fullWidth
                     multiline
                     minRows={2}
@@ -694,7 +788,14 @@ const TicketsPage = () => {
                         <SendRounded />
                       )
                     }
-                    disabled={replying || !reply.trim()}
+                    disabled={
+                      writing ||
+                      refreshingTickets ||
+                      detailFailed ||
+                      listFailed ||
+                      !detail ||
+                      !reply.trim()
+                    }
                     onClick={() => void replyTicket()}
                     sx={{ flexShrink: 0 }}
                   >

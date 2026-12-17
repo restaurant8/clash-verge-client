@@ -1,5 +1,6 @@
 pub mod autostart;
 pub mod backup;
+pub(crate) mod backup_archive;
 pub mod handle;
 pub mod hotkey;
 pub mod logger;

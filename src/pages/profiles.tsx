@@ -71,6 +71,7 @@ import {
   useSetLoadingCache,
   useThemeMode,
 } from '@/services/states'
+import { isManagedXboardProfile } from '@/services/xboard/subscription'
 import { debugLog } from '@/utils/debug'
 
 // 与 src-tauri/src/main.rs 的 worker_limit 上限(8)保持一致，避免前后端更新风暴不对齐
@@ -281,7 +282,9 @@ const ProfilePage = () => {
 
     const type1 = ['local', 'remote']
 
-    return items.filter((i) => i && type1.includes(i.type!))
+    return items.filter(
+      (i) => i && type1.includes(i.type!) && !isManagedXboardProfile(i),
+    )
   }, [profiles])
 
   const currentActivatings = () => {

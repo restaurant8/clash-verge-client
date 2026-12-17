@@ -24,6 +24,7 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material'
+import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useLockFn } from 'ahooks'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -158,35 +159,6 @@ const validateEmailAddress = (
   }
 
   return ''
-}
-
-const loadedScripts = new Map<string, Promise<void>>()
-
-const loadExternalScript = (id: string, src: string) => {
-  if (loadedScripts.has(id)) return loadedScripts.get(id)!
-
-  const promise = new Promise<void>((resolve, reject) => {
-    const existing = document.getElementById(id) as HTMLScriptElement | null
-    if (existing?.dataset.loaded === 'true') {
-      resolve()
-      return
-    }
-
-    const script = existing ?? document.createElement('script')
-    script.id = id
-    script.src = src
-    script.async = true
-    script.defer = true
-    script.onload = () => {
-      script.dataset.loaded = 'true'
-      resolve()
-    }
-    script.onerror = () => reject(new Error('人机验证加载失败，请稍后重试'))
-    if (!existing) document.head.appendChild(script)
-  })
-
-  loadedScripts.set(id, promise)
-  return promise
 }
 
 const getCaptchaSiteKey = (settings: ReturnType<typeof getAuthSettings>) => {
@@ -529,124 +501,109 @@ const CaptchaControl = ({
   onTokenChange: (token: string) => void
   onError: (message: string) => void
 }) => {
-  const containerRef = useRef<HTMLDivElement | null>(null)
-  const widgetRef = useRef<string | number | null>(null)
   const siteKey = getCaptchaSiteKey(settings)
-
+  const frameRef = useRef<HTMLIFrameElement>(null)
+  const [src, setSrc] = useState('')
+  const [retry, setRetry] = useState(0)
+  const [failed, setFailed] = useState(false)
   useEffect(() => {
-    if (resetKey < 0) return
     if (!settings.captchaEnabled || !siteKey) return
-
     let disposed = false
-    const container = containerRef.current
-    if (!container) return
-
+    let expected = ''
     onTokenChange('')
-    container.innerHTML = ''
-
-    const renderCaptcha = async () => {
-      try {
-        if (settings.captchaType === 'turnstile') {
-          await loadExternalScript(
-            'cf-turnstile-api',
-            'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
-          )
-          if (disposed) return
-          widgetRef.current = (window as any).turnstile?.render(container, {
-            sitekey: siteKey,
-            callback: (token: string) => onTokenChange(token),
-            'expired-callback': () => onTokenChange(''),
-            'error-callback': () => onTokenChange(''),
-          })
-          return
-        }
-
-        if (settings.captchaType === 'recaptcha-v3') {
-          await loadExternalScript(
-            'google-recaptcha-v3-api',
-            `https://www.google.com/recaptcha/api.js?render=${encodeURIComponent(siteKey)}`,
-          )
-          if (disposed) return
-          ;(window as any).grecaptcha?.ready(() => {
-            if (disposed) return
-            ;(window as any).grecaptcha
-              ?.execute(siteKey, { action: 'register' })
-              .then((token: string) => {
-                if (!disposed) onTokenChange(token)
-              })
-              .catch(() => {
-                if (!disposed) onError('人机验证失败，请稍后重试')
-              })
-          })
-          return
-        }
-
-        await loadExternalScript(
-          'google-recaptcha-api',
-          'https://www.google.com/recaptcha/api.js?render=explicit',
-        )
-        if (disposed) return
-        widgetRef.current = (window as any).grecaptcha?.render(container, {
-          sitekey: siteKey,
-          callback: (token: string) => onTokenChange(token),
-          'expired-callback': () => onTokenChange(''),
-          'error-callback': () => onTokenChange(''),
-        })
-      } catch {
-        if (!disposed) onError('人机验证加载失败，请稍后重试')
-      }
+    const fail = () => {
+      if (disposed) return
+      setFailed(true)
+      onTokenChange('')
+      onError('人机验证加载失败或已过期，请重新验证')
     }
-
-    void renderCaptcha()
-
+    const timer = window.setTimeout(fail, 20000)
+    const onMessage = (event: MessageEvent) => {
+      if (
+        disposed ||
+        !expected ||
+        event.source !== frameRef.current?.contentWindow ||
+        event.origin !== expected ||
+        event.data?.type !== 'muacloud-captcha'
+      )
+        return
+      window.clearTimeout(timer)
+      if (event.data.error || typeof event.data.token !== 'string') {
+        fail()
+        return
+      }
+      setFailed(false)
+      onTokenChange(event.data.token)
+    }
+    window.addEventListener('message', onMessage)
+    void invoke<string>('captcha_origin')
+      .then((origin) => {
+        if (disposed) return
+        if (
+          origin === window.location.origin ||
+          !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)
+        )
+          throw new Error('验证窗口不可用')
+        expected = origin
+        const query = new URLSearchParams({
+          key: siteKey,
+          type: settings.captchaType,
+          parent: window.location.origin,
+        })
+        setSrc(origin + '/captcha#' + query.toString())
+      })
+      .catch(fail)
     return () => {
       disposed = true
-      if (settings.captchaType === 'turnstile' && widgetRef.current) {
-        ;(window as any).turnstile?.remove?.(widgetRef.current)
-      }
-      if (settings.captchaType !== 'turnstile' && widgetRef.current !== null) {
-        ;(window as any).grecaptcha?.reset?.(widgetRef.current)
-      }
-      container.innerHTML = ''
-      widgetRef.current = null
+      window.clearTimeout(timer)
+      window.removeEventListener('message', onMessage)
     }
   }, [
-    onError,
-    onTokenChange,
-    resetKey,
-    settings.captchaEnabled,
-    settings.captchaType,
     siteKey,
+    settings.captchaType,
+    settings.captchaEnabled,
+    onTokenChange,
+    onError,
+    resetKey,
+    retry,
   ])
-
   if (!settings.captchaEnabled) return null
-
-  if (!siteKey) {
+  if (!siteKey)
     return (
       <Alert severity="warning">人机验证配置缺少站点密钥，请联系支持</Alert>
     )
-  }
-
   return (
-    <Box
-      sx={{
-        minHeight: settings.captchaType === 'recaptcha-v3' ? 42 : 74,
-        display: 'grid',
-        alignItems: 'center',
-        border: '1px solid',
-        borderColor: '#dbe7e2',
-        borderRadius: 1,
-        px: 1,
-        py: 1,
-        bgcolor: '#eeeeee',
-      }}
-    >
-      {settings.captchaType === 'recaptcha-v3' && (
-        <Typography variant="caption" color="text.secondary">
-          正在准备人机验证
-        </Typography>
+    <Box sx={{ display: 'grid', justifyItems: 'center', gap: 0.5 }}>
+      {src && !failed && (
+        <iframe
+          key={retry}
+          ref={frameRef}
+          title="人机验证"
+          // The challenge needs its own origin. The strict loopback check above
+          // prevents this frame from sharing the app's origin or storage.
+          // eslint-disable-next-line @eslint-react/dom-no-unsafe-iframe-sandbox
+          sandbox="allow-scripts allow-same-origin"
+          referrerPolicy="no-referrer"
+          style={{
+            border: 0,
+            width: '100%',
+            height: settings.captchaType === 'recaptcha-v3' ? 65 : 82,
+          }}
+          src={src}
+        />
       )}
-      <Box ref={containerRef} />
+      {failed && (
+        <Button
+          onClick={() => {
+            onError('')
+            setSrc('')
+            setFailed(false)
+            setRetry((value) => value + 1)
+          }}
+        >
+          重新加载人机验证
+        </Button>
+      )}
     </Box>
   )
 }
@@ -1405,6 +1362,11 @@ const AuthPanel = () => {
             )}
             {captchaVisible && (
               <CaptchaControl
+                key={JSON.stringify([
+                  captchaResetKey,
+                  authSettings.captchaType,
+                  getCaptchaSiteKey(authSettings),
+                ])}
                 settings={authSettings}
                 resetKey={captchaResetKey}
                 onTokenChange={setCaptchaToken}

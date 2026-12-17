@@ -133,6 +133,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
+          components: clippy
           targets: ${{ matrix.target }}
 
       - name: Rust Cache
@@ -158,6 +159,20 @@ jobs:
 
       - name: Prepare Sidecars and Resources
         run: pnpm run prebuild ${{ matrix.target }}
+
+      - name: Check client and run workspace tests
+        if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          node --test tests/*.test.mjs
+          pnpm exec tsc --noEmit
+          pnpm exec eslint -c eslint.config.ts --max-warnings=0 src
+          cargo test --workspace --locked
+          cargo test --locked -p clash_verge_service_ipc --features standalone --lib
+          cargo clippy --workspace --locked --all-targets
+          cargo clippy --locked -p clash_verge_service_ipc --features standalone --all-targets
 
       - name: Build Tauri Bundle
         env:

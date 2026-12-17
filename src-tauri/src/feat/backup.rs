@@ -1,6 +1,6 @@
 use crate::{
     config::{Config, IClashTemp, IProfiles, IVerge},
-    core::backup,
+    core::{backup, backup_archive},
     process::AsyncHandler,
     utils::{
         dirs::{PathBufExec as _, app_home_dir, local_backup_dir, verge_path},
@@ -62,9 +62,44 @@ async fn finalize_restored_verge_config(
 
     // Ensure side-effects (flags, tray, sysproxy, hotkeys, auto-backup refresh, etc.) run.
     // Use not_save_file = true to avoid extra I/O (we already persisted the restored file).
-    if let Err(err) = super::patch_verge(&restored, true).await {
-        logging!(error, Type::Backup, "Failed to apply restored verge config: {err:#?}");
+    super::patch_verge(&restored, true).await
+}
+
+async fn restore_archive(source: PathBuf) -> Result<()> {
+    let _guard = backup_archive::LOCK.try_lock()?;
+    let home = app_home_dir()?;
+    let verge = Config::verge().await;
+    let clash = Config::clash().await;
+    let profiles = Config::profiles().await;
+    let prev_verge = verge.data_arc();
+    let prev_clash = clash.data_arc();
+    let prev_profiles = profiles.data_arc();
+
+    let mut restore = AsyncHandler::spawn_blocking(move || backup_archive::Restore::prepare(home, &source)).await??;
+    let result = finalize_restored_verge_config(
+        prev_verge.webdav_url.clone(),
+        prev_verge.webdav_username.clone(),
+        prev_verge.webdav_password.clone(),
+    )
+    .await;
+    if let Err(err) = result {
+        let disk = restore.rollback();
+        clash.edit_draft(|d| *d = (**prev_clash).clone());
+        clash.apply();
+        profiles.edit_draft(|d| *d = (**prev_profiles).clone());
+        profiles.apply();
+        verge.edit_draft(|d| *d = (**prev_verge).clone());
+        verge.apply();
+        let applied = super::patch_verge(&prev_verge, true).await;
+        disk?;
+        if let Err(recovery) = applied {
+            return Err(anyhow!(
+                "Restore failed ({err}), original settings need a restart ({recovery})"
+            ));
+        }
+        return Err(err);
     }
+    restore.commit();
     Ok(())
 }
 
@@ -82,6 +117,7 @@ pub async fn create_backup_and_upload_webdav() -> Result<()> {
         logging!(error, Type::Backup, "Failed to upload to WebDAV: {err:#?}");
         // 上传失败时重置客户端缓存
         backup::WebDavClient::global().reset();
+        let _ = temp_file_path.remove_if_exists().await;
         return Err(err);
     }
 
@@ -102,6 +138,7 @@ pub async fn list_wevdav_backup() -> Result<Vec<ListFile>> {
 
 /// Delete WebDAV backup
 pub async fn delete_webdav_backup(filename: String) -> Result<()> {
+    backup_archive::validate_name(&filename)?;
     backup::WebDavClient::global().delete(filename).await.map_err(|err| {
         logging!(error, Type::Backup, "Failed to delete WebDAV backup file: {err:#?}");
         err
@@ -110,32 +147,11 @@ pub async fn delete_webdav_backup(filename: String) -> Result<()> {
 
 /// Restore WebDAV backup
 pub async fn restore_webdav_backup(filename: String) -> Result<()> {
-    let verge = Config::verge().await;
-    let verge_data = verge.latest_arc();
-    let webdav_url = verge_data.webdav_url.clone();
-    let webdav_username = verge_data.webdav_username.clone();
-    let webdav_password = verge_data.webdav_password.clone();
-
-    let backup_storage_path = app_home_dir()
-        .map_err(|e| anyhow::anyhow!("Failed to get app home dir: {e}"))?
-        .join(filename.as_str());
-    backup::WebDavClient::global()
-        .download(filename, backup_storage_path.clone())
-        .await
-        .map_err(|err| {
-            logging!(error, Type::Backup, "Failed to download WebDAV backup file: {err:#?}");
-            err
-        })?;
-
-    // extract zip file
-    let value = backup_storage_path.clone();
-    let file = AsyncHandler::spawn_blocking(move || std::fs::File::open(&value)).await??;
-    let mut zip = zip::ZipArchive::new(file)?;
-    zip.extract(app_home_dir()?)?;
-    let res = finalize_restored_verge_config(webdav_url, webdav_username, webdav_password).await;
-    // Finally remove the temp file (attempt cleanup even if finalize fails)
-    let _ = backup_storage_path.remove_if_exists().await;
-    res
+    backup_archive::validate_name(&filename)?;
+    let staging = tempfile::tempdir()?;
+    let file = staging.path().join("download.zip");
+    backup::WebDavClient::global().download(filename, file.clone()).await?;
+    restore_archive(file).await
 }
 
 /// Create a backup and save to local storage
@@ -198,6 +214,7 @@ pub async fn import_local_backup(source: String) -> Result<String> {
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("Invalid backup file name"))?;
 
+    backup_archive::validate_name(file_name)?;
     let backup_dir = local_backup_dir()?;
     let target_path = backup_dir.join(file_name);
 
@@ -284,6 +301,7 @@ pub async fn list_local_backup() -> Result<Vec<LocalBackupFile>> {
 
 /// Delete local backup
 pub async fn delete_local_backup(filename: String) -> Result<()> {
+    backup_archive::validate_name(&filename)?;
     let backup_dir = local_backup_dir()?;
     let target_path = backup_dir.join(filename.as_str());
     if !target_path.exists() {
@@ -296,31 +314,19 @@ pub async fn delete_local_backup(filename: String) -> Result<()> {
 
 /// Restore local backup
 pub async fn restore_local_backup(filename: String) -> Result<()> {
+    backup_archive::validate_name(&filename)?;
     let backup_dir = local_backup_dir()?;
     let target_path = backup_dir.join(filename.as_str());
     if !target_path.exists() {
         return Err(anyhow!("Backup file not found: {}", filename));
     }
 
-    let (webdav_url, webdav_username, webdav_password) = {
-        let verge = Config::verge().await;
-        let verge = verge.latest_arc();
-        (
-            verge.webdav_url.clone(),
-            verge.webdav_username.clone(),
-            verge.webdav_password.clone(),
-        )
-    };
-
-    let file = AsyncHandler::spawn_blocking(move || std::fs::File::open(&target_path)).await??;
-    let mut zip = zip::ZipArchive::new(file)?;
-    zip.extract(app_home_dir()?)?;
-    finalize_restored_verge_config(webdav_url, webdav_username, webdav_password).await?;
-    Ok(())
+    restore_archive(target_path).await
 }
 
 /// Export local backup file to user selected destination
 pub async fn export_local_backup(filename: String, destination: String) -> Result<()> {
+    backup_archive::validate_name(&filename)?;
     let backup_dir = local_backup_dir()?;
     let source_path = backup_dir.join(filename.as_str());
     if !source_path.exists() {

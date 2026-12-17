@@ -5,6 +5,7 @@ import {
   UploadRounded,
 } from '@mui/icons-material'
 import {
+  Alert,
   alpha,
   Box,
   Button,
@@ -28,16 +29,24 @@ import { formatBytes, formatDateTime } from '@/services/xboard/format'
 
 const TrafficRecordsPage = () => {
   const { session, appConfig, resourceCache, loadTrafficLogs } = useXboard()
+  const [failed, setFailed] = useState(false)
   const [refreshingLogs, setRefreshingLogs] = useState(false)
 
+  const featureEnabled = ![false, 0, '0', 'false'].includes(
+    appConfig?.features?.enable_traffic_log,
+  )
   useEffect(() => {
-    void loadTrafficLogs()
-  }, [loadTrafficLogs])
+    if (session && featureEnabled)
+      void loadTrafficLogs().catch(() => setFailed(true))
+  }, [loadTrafficLogs, session, featureEnabled])
 
   const refreshLogs = useLockFn(async () => {
     setRefreshingLogs(true)
     try {
       await loadTrafficLogs(true)
+      setFailed(false)
+    } catch {
+      setFailed(true)
     } finally {
       setRefreshingLogs(false)
     }
@@ -47,10 +56,6 @@ const TrafficRecordsPage = () => {
     () => resourceCache.trafficLogs ?? [],
     [resourceCache.trafficLogs],
   )
-  const featureEnabled = ![false, 0, '0', 'false'].includes(
-    appConfig?.features?.enable_traffic_log,
-  )
-
   const summary = useMemo(
     () =>
       trafficLogs.reduce(
@@ -123,7 +128,15 @@ const TrafficRecordsPage = () => {
         </Button>
       }
     >
-      {trafficLogs.length ? (
+      {failed && (
+        <Alert severity="error" sx={{ mb: 2 }}>
+          流量记录加载失败，请点击刷新重试。
+          {resourceCache.trafficLogs && '显示的是上次加载的内容。'}
+        </Alert>
+      )}
+      {!resourceCache.trafficLogs ? (
+        !failed && <CircularProgress size={24} aria-label="正在加载流量记录" />
+      ) : trafficLogs.length ? (
         <Stack spacing={2}>
           <XboardPanel sx={{ px: 0 }}>
             <Box

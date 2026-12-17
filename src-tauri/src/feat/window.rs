@@ -109,7 +109,7 @@ pub async fn clean_async(sys_proxy_enabled: bool, tun_enabled: bool) -> bool {
 
     // 重置系统代理
     let proxy_task = tokio::task::spawn(async move {
-        if !sys_proxy_enabled {
+        if !sys_proxy_enabled && !sysopt::Sysopt::global().has_pending_proxy() {
             logging!(info, Type::Window, "系统代理未启用，跳过重置");
             return true;
         }
@@ -194,9 +194,13 @@ pub async fn clean_async(sys_proxy_enabled: bool, tun_enabled: bool) -> bool {
         )
         .await
         {
-            Ok(_) => {
+            Ok(Ok(())) => {
                 logging!(info, Type::Window, "DNS设置已恢复");
                 true
+            }
+            Ok(Err(err)) => {
+                logging!(warn, Type::Window, "恢复 DNS 设置失败: {err}");
+                false
             }
             Err(_) => {
                 logging!(warn, Type::Window, "Warning: 恢复DNS设置超时");

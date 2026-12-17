@@ -43,6 +43,7 @@ impl fmt::Display for RunningMode {
 pub struct CoreManager {
     state: ArcSwap<State>,
     last_update: ArcSwapOption<Instant>,
+    last_recovery: ArcSwapOption<Instant>,
     #[cfg(target_os = "windows")]
     job_handle: ArcSwapOption<OwnedHandle>,
     config_update_in_progress: AtomicBool,
@@ -74,6 +75,7 @@ impl Default for CoreManager {
         Self {
             state: ArcSwap::new(Arc::new(State::default())),
             last_update: ArcSwapOption::new(None),
+            last_recovery: ArcSwapOption::new(None),
             #[cfg(target_os = "windows")]
             job_handle: ArcSwapOption::new(None),
             config_update_in_progress: AtomicBool::new(false),
@@ -110,9 +112,11 @@ impl CoreManager {
         state.running_mode.store(Arc::new(mode));
     }
 
-    pub fn set_running_child_sidecar(&self, child: CommandChild) {
-        let state = self.state.load();
-        state.child_sidecar.store(Some(Arc::new(child)));
+    fn set_running_child_sidecar(&self, child: CommandChild) -> std::sync::Weak<CommandChild> {
+        let child = Arc::new(child);
+        let identity = Arc::downgrade(&child);
+        self.state.load().child_sidecar.store(Some(child));
+        identity
     }
 
     pub fn set_last_update(&self, time: Instant) {
@@ -139,8 +143,14 @@ impl CoreManager {
     }
 
     pub async fn init(&self) -> Result<()> {
-        self.start_core().await?;
-        Ok(())
+        let _patch = crate::feat::VERGE_PATCH_LOCK.lock().await;
+        let _life = self.lifecycle_lock.lock().await;
+        if let Err(err) = self.start_core_inner().await {
+            self.handle_unavailable_core().await;
+            return Err(err);
+        }
+        crate::config::Config::runtime().await.apply();
+        self.init_proxy_after_start().await
     }
 }
 

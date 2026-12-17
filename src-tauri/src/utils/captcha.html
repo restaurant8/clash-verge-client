@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://challenges.cloudflare.com https://www.google.com https://www.gstatic.com; style-src 'unsafe-inline'; img-src https: data:; frame-src https://challenges.cloudflare.com https://www.google.com https://recaptcha.google.com; connect-src https://challenges.cloudflare.com https://www.google.com https://www.gstatic.com">
+<style>body{margin:0;display:flex;justify-content:center}</style>
+</head>
+<body>
+<div id="challenge"></div>
+<script>
+  // Only a public site key and the challenge type cross this origin boundary.
+  const settings = new URLSearchParams(location.hash.slice(1))
+  const sitekey = settings.get('key')
+  const type = settings.get('type')
+  const target = settings.get('parent')
+  const notify = (token, error = false) => {
+    window.parent.postMessage({type:'muacloud-captcha', token, error}, target === 'null' ? '*' : target)
+  }
+  const fail = () => notify('', true)
+  function init() {
+    const config = { sitekey, callback: token => notify(token), 'expired-callback': fail, 'error-callback': fail }
+    if (type === 'turnstile') {
+      window.turnstile.render('#challenge',config)
+    } else if (type === 'recaptcha-v3') {
+      window.grecaptcha.ready(() => {
+        window.grecaptcha.execute(sitekey,{action:'register'}).then(token => notify(token)).catch(fail)
+      })
+    } else {
+      window.grecaptcha.render('challenge',config)
+    }
+  }
+  if (sitekey && target && window.parent !== window) {
+    const script = document.createElement('script')
+    script.src = type === 'turnstile'
+      ? 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+      : 'https://www.google.com/recaptcha/api.js?render=' + (type==='recaptcha-v3'?encodeURIComponent(sitekey):'explicit')
+    script.onload = () => { try { if (type !== 'recaptcha-v3') notify(''); init() } catch { fail() } }
+    script.onerror = fail
+    document.head.appendChild(script)
+  }
+</script>
+</body>
+</html>

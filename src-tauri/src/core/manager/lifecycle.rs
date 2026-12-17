@@ -5,7 +5,7 @@ use crate::core::handle::Handle;
 use crate::core::manager::CLASH_LOGGER;
 use crate::core::service::{SERVICE_MANAGER, ServiceStatus};
 use anyhow::Result;
-use clash_verge_logging::{Type, logging};
+use clash_verge_logging::{Type, logging, logging_error};
 use scopeguard::defer;
 use smartstring::alias::String;
 use tauri_plugin_clash_verge_sysinfo;
@@ -35,7 +35,7 @@ impl CoreManager {
     }
 
     /// 调用者须已持有 `lifecycle_lock`。
-    async fn start_core_inner(&self) -> Result<()> {
+    pub(super) async fn start_core_inner(&self) -> Result<()> {
         // 退出中不再启动新内核。
         if Handle::global().is_exiting() {
             return Ok(());
@@ -109,7 +109,15 @@ impl CoreManager {
         let _life = self.lifecycle_lock.lock().await;
         logging!(info, Type::Core, "Restarting core");
         self.stop_core_inner().await?;
-        self.start_core_inner().await
+        if let Err(err) = self.start_core_inner().await {
+            // A failed restart must not leave an active guard forwarding
+            // traffic to the old core. The caller owns its config draft.
+            logging_error!(Type::Core, crate::core::sysopt::Sysopt::global().reset_sysproxy().await);
+            #[cfg(target_os = "macos")]
+            logging_error!(Type::Core, crate::utils::resolve::dns::restore_public_dns().await);
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub async fn change_core(&self, clash_core: &String) -> Result<(), String> {
@@ -138,7 +146,65 @@ impl CoreManager {
         });
     }
 
-    fn after_core_process(&self) {
+    // Caller serializes the config and the lifecycle. Do not use a regular
+    // proxy toggle here: it may try to reload an unavailable core.
+    pub(super) async fn handle_unavailable_core(&self) {
+        logging_error!(Type::Core, crate::core::sysopt::Sysopt::global().reset_sysproxy().await);
+        if Handle::global().is_exiting() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(*self.get_running_mode(), RunningMode::NotRunning) {
+            logging_error!(Type::Core, crate::utils::resolve::dns::restore_public_dns().await);
+        }
+        if matches!(*self.get_running_mode(), RunningMode::NotRunning) && self.try_start_config_update() {
+            defer! { self.finish_config_update(); }
+            let runtime = Config::runtime().await;
+            runtime.edit_draft(|data| {
+                if let Some(config) = data.config.as_mut()
+                    && let Some(tun) = config.get_mut("tun").and_then(|tun| tun.as_mapping_mut())
+                {
+                    tun.insert("enable".into(), false.into());
+                }
+            });
+            runtime.apply();
+        }
+        let verge = Config::verge().await;
+        verge.edit_draft(|d| {
+            d.enable_system_proxy = Some(false);
+            if matches!(*self.get_running_mode(), RunningMode::NotRunning) {
+                d.enable_tun_mode = Some(false);
+            }
+        });
+        verge.apply();
+        logging_error!(Type::Config, verge.data_arc().save_file().await);
+        Handle::refresh_verge();
+        Handle::refresh_clash();
+        crate::core::tray::Tray::global().update_menu_and_icon().await;
+    }
+
+    pub(super) async fn init_proxy_after_start(&self) -> Result<()> {
+        if Handle::global().is_exiting() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        crate::utils::resolve::dns::sync_public_dns().await;
+        let sys = crate::core::sysopt::Sysopt::global();
+        if let Err(err) = sys.update_sysproxy().await {
+            if Config::verge().await.data_arc().enable_system_proxy == Some(true) {
+                self.handle_unavailable_core().await;
+                return Err(err);
+            }
+            // An offline machine may have no active network service. Surface
+            // the uncertainty without turning a running core into a startup failure.
+            logging!(warn, Type::Core, "系统代理清理状态未知: {err}");
+            Handle::notice_message("set_config::error", format!("请检查系统代理状态：{err}"));
+        }
+        sys.refresh_guard().await;
+        Ok(())
+    }
+
+    pub(super) fn after_core_process(&self) {
         let app_handle = Handle::app_handle();
         tauri_plugin_clash_verge_sysinfo::set_app_core_mode(app_handle, self.get_running_mode().to_string());
     }

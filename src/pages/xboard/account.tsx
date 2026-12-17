@@ -68,6 +68,7 @@ const normalizeUrl = (value: unknown) => {
 const AccountPage = () => {
   const {
     session,
+    sessionEpoch,
     userInfo,
     subscribeInfo,
     client,
@@ -98,8 +99,9 @@ const AccountPage = () => {
     features.enable_commission_system,
   )
   const invite = useQuery({
-    queryKey: ['account-invite', session?.loggedInAt],
-    queryFn: () => client.inviteInfo(session!.authData),
+    queryKey: ['account-invite', session?.loggedInAt, sessionEpoch],
+    queryFn: () =>
+      session ? client.inviteInfo(session.authData) : Promise.resolve({}),
     enabled: Boolean(session) && (inviteEnabled || commissionEnabled),
     gcTime: 0,
     retry: false,
@@ -137,9 +139,13 @@ const AccountPage = () => {
     setMessage('')
     try {
       await client.resetSecurity(session.authData)
-      await refreshAccount()
-      setMessageType('success')
-      setMessage('订阅已重置，请重新连接。其他设备需要重新导入订阅。')
+      const synced = await refreshAccount().catch(() => false)
+      setMessageType(synced ? 'success' : 'info')
+      setMessage(
+        synced
+          ? '订阅已重置，请重新连接。其他设备需要重新导入订阅。'
+          : '订阅已重置，同步尚未完成。请刷新账户，无需再次重置。',
+      )
     } catch (error) {
       setMessageType('error')
       setMessage(error instanceof Error ? error.message : '重置订阅失败')
@@ -151,11 +157,19 @@ const AccountPage = () => {
   const refreshAccountInfo = useLockFn(async () => {
     setRefreshingAccount(true)
     try {
-      await Promise.all([
+      const [synced] = await Promise.all([
         refreshAccount(),
         loadAccountExtras(),
         (inviteEnabled || commissionEnabled) && invite.refetch(),
       ])
+      setMessageType(synced ? 'success' : 'info')
+      setMessage(
+        synced ? '账户和订阅已同步。' : '账户或订阅同步失败，请稍后刷新。',
+      )
+      if (synced) setReminderOverrides({})
+    } catch {
+      setMessageType('error')
+      setMessage('账户刷新失败，请稍后重试。')
     } finally {
       setRefreshingAccount(false)
     }
@@ -171,7 +185,11 @@ const AccountPage = () => {
         await client.updateUser(session.authData, {
           [key]: checked ? 1 : 0,
         })
-        await refreshAccount()
+        if (!(await refreshAccount().catch(() => false))) {
+          setMessageType('info')
+          setMessage('通知设置已保存，请稍后刷新账户同步。')
+          return
+        }
         setReminderOverrides((prev) => {
           const next = { ...prev }
           delete next[key]
@@ -214,13 +232,19 @@ const AccountPage = () => {
         session.authData,
         Math.trunc(commissionBalance),
       )
-      await Promise.all([
-        refreshAccount(),
-        loadAccountExtras(),
-        (inviteEnabled || commissionEnabled) && invite.refetch(),
-      ])
-      setMessageType('success')
-      setMessage('返利已转换到余额')
+      const synced = await refreshAccount().catch(() => false)
+      setMessageType(synced ? 'success' : 'info')
+      setMessage(
+        synced
+          ? '返利已转换到余额'
+          : '返利已转换到余额，请刷新账户同步，无需重复转换。',
+      )
+      if (synced) {
+        await Promise.allSettled([
+          loadAccountExtras(),
+          (inviteEnabled || commissionEnabled) && invite.refetch(),
+        ])
+      }
     } catch (error) {
       setMessageType('error')
       setMessage(error instanceof Error ? error.message : '返利转换失败')

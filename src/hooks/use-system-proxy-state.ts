@@ -13,7 +13,7 @@ export const useSystemProxyState = () => {
   const { verge, mutateVerge, patchVerge } = useVerge()
   const { sysproxy } = useSystemData()
   const { clashConfig } = useClashConfigData()
-  const { data: autoproxy } = useQuery({
+  const { data: autoproxy, isError: pacReadFailed } = useQuery({
     queryKey: ['getAutotemProxy'],
     queryFn: getAutotemProxy,
     refetchOnWindowFocus: true,
@@ -31,11 +31,11 @@ export const useSystemProxyState = () => {
   const indicator = (() => {
     const host = proxy_host || '127.0.0.1'
     if (proxy_auto_config) {
-      if (!autoproxy?.enable) return false
-      const pacPort = import.meta.env.DEV ? 11233 : 33331
-      return autoproxy.url === `http://${host}:${pacPort}/commands/pac`
+      // 探测失败时保留断开入口，避免把未知状态显示成已关闭。
+      return pacReadFailed ? !!enable_system_proxy : !!autoproxy?.owned
     } else {
-      if (!sysproxy?.enable) return false
+      if (!sysproxy) return !!enable_system_proxy
+      if (!sysproxy.enable) return false
       const port = verge_mixed_port || clashConfig?.mixedPort || 17997
       return sysproxy.server === `${host}:${port}`
     }
@@ -82,6 +82,7 @@ export const useSystemProxyState = () => {
 
   return {
     indicator,
+    pacPort: autoproxy?.pacPort,
     configState: enable_system_proxy ?? false,
     toggleSystemProxy,
     invalidateProxyState,

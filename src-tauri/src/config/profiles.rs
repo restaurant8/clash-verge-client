@@ -297,8 +297,7 @@ impl IProfiles {
     /// delete item
     /// if delete the current then return true
     pub async fn delete_item(&mut self, uid: &String) -> Result<bool> {
-        let current = self.current.as_ref().unwrap_or(uid);
-        let current = current.clone();
+        let was_current = self.current.as_ref() == Some(uid);
         let delete_uids = {
             let item = self.get_item(uid)?;
             let option = item.option.as_ref();
@@ -314,21 +313,48 @@ impl IProfiles {
                 .collect::<Vec<_>>()
             })
         };
-        let mut items = self.items.take().unwrap_or_default();
+        let mut items = self.items.clone().unwrap_or_default();
 
         // remove the main item (if exists) and delete its file
-        if let Some(file) = Self::take_item_file_by_uid(&mut items, Some(uid.as_str())) {
-            let _ = dirs::app_profiles_dir()?.join(file.as_str()).remove_if_exists().await;
+        if let Some(file) = Self::take_item_file_by_uid(&mut items, Some(uid.as_str()))
+            && !items.iter().any(|item| item.file.as_ref() == Some(&file))
+        {
+            dirs::app_profiles_dir()?.join(file.as_str()).remove_if_exists().await?;
         }
 
         for delete_uid in delete_uids {
-            if let Some(file) = Self::take_item_file_by_uid(&mut items, delete_uid.as_deref()) {
-                let _ = dirs::app_profiles_dir()?.join(file.as_str()).remove_if_exists().await;
+            let Some(referenced) = delete_uid.as_deref() else {
+                continue;
+            };
+            if matches!(referenced, "Merge" | "Script")
+                || items.iter().any(|item| {
+                    item.uid.as_deref() == Some(referenced) && matches!(item.itype.as_deref(), Some("local" | "remote"))
+                })
+                || items.iter().any(|item| {
+                    item.option.as_ref().is_some_and(|options| {
+                        [
+                            &options.merge,
+                            &options.script,
+                            &options.rules,
+                            &options.proxies,
+                            &options.groups,
+                        ]
+                        .iter()
+                        .any(|key| key.as_deref() == Some(referenced))
+                    })
+                })
+            {
+                continue;
+            }
+            if let Some(file) = Self::take_item_file_by_uid(&mut items, delete_uid.as_deref())
+                && !items.iter().any(|item| item.file.as_ref() == Some(&file))
+            {
+                dirs::app_profiles_dir()?.join(file.as_str()).remove_if_exists().await?;
             }
         }
 
         // delete the original uid
-        if current == *uid {
+        if was_current {
             self.current = None;
             for item in items.iter() {
                 if item.itype == Some("remote".into()) || item.itype == Some("local".into()) {
@@ -340,7 +366,7 @@ impl IProfiles {
 
         self.items = Some(items);
         self.save_file().await?;
-        Ok(current == *uid)
+        Ok(was_current)
     }
 
     /// 获取current指向的订阅内容

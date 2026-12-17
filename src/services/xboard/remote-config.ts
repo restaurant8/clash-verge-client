@@ -1,3 +1,4 @@
+import { apiOrigins } from './api-domain-health'
 import { xboardFetch } from './http'
 import type { XboardRemoteConfig, XboardResolvedConfig } from './types'
 
@@ -89,14 +90,7 @@ const clampNumber = (value: number, min: number, max: number) =>
 const firstConfigValue = (...values: unknown[]) =>
   values.find((value) => value !== undefined && value !== null && value !== '')
 
-export const parseDomainList = (...values: unknown[]) => {
-  const domains = values
-    .flatMap((value) => String(value ?? '').split(';'))
-    .map(normalizeDomain)
-    .filter(Boolean)
-
-  return [...new Set(domains)]
-}
+export const parseDomainList = apiOrigins
 
 export const parseEnvConfig = (input: string) => {
   const data: Record<string, string> = {}
@@ -228,7 +222,6 @@ const readCachedConfig = (): XboardResolvedConfig | null => {
     const apiDomains = parseDomainList(
       remoteConfig.api_domains,
       remoteConfig.backup_api_domains,
-      parsed.activeApiDomain,
     )
     const apiRequestDomains = parseDomainList(
       remoteConfig['domains-api'],
@@ -278,8 +271,11 @@ const fetchRemoteEnv = async () => {
       const text = await fetchText(source)
       const parsed = parseEnvConfig(text)
       if (
-        !String(parsed['domains-api'] || '').trim() &&
-        !String(parsed.api_domains || '').trim()
+        !parseDomainList(
+          parsed['domains-api'],
+          parsed.api_domains,
+          parsed.backup_api_domains,
+        ).length
       ) {
         throw new Error(`${source} 缺少 domains-api 或 api_domains`)
       }
@@ -337,7 +333,6 @@ export const resolveXboardRemoteConfig = async (
   const apiDomains = parseDomainList(
     normalizedRemoteConfig.api_domains,
     normalizedRemoteConfig.backup_api_domains,
-    cached?.activeApiDomain,
     XBOARD_FALLBACK_API_DOMAIN,
   )
   const apiRequestDomains = parseDomainList(

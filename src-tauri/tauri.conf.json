@@ -1,5 +1,5 @@
 {
-  "version": "2.5.8",
+  "version": "2.5.9",
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "bundle": {
     "active": true,
@@ -55,7 +55,7 @@
           "requireLiteralLeadingDot": false
         }
       },
-      "csp": null
+      "csp": "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'; frame-src http://127.0.0.1:*"
     }
   }
 }

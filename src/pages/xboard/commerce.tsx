@@ -1,14 +1,17 @@
 import { CreditCardRounded, RefreshRounded } from '@mui/icons-material'
 import {
   Button,
+  Alert,
   CircularProgress,
   InputAdornment,
   MenuItem,
   TextField,
 } from '@mui/material'
+import { useNavigate } from 'react-router'
 
 import { getPaymentId, getPaymentLabel } from '@/services/xboard/order'
 
+import { useOrderCheckout } from './use-order-checkout'
 import type { usePaymentChoice } from './use-payment-choice'
 
 export const PaymentChoice = ({
@@ -76,3 +79,40 @@ export const RefreshButton = ({
     {label}
   </Button>
 )
+
+export const CheckoutNotice = ({ link = false }: { link?: boolean }) => {
+  const navigate = useNavigate()
+  const { tracker, state } = useOrderCheckout()
+  if (!state.message) return null
+  return (
+    <Alert
+      severity={state.severity}
+      sx={{ overflowWrap: 'anywhere' }}
+      action={
+        <>
+          {state.retry && (
+            <Button
+              color="inherit"
+              size="small"
+              disabled={state.busy}
+              onClick={() => void tracker.retry()}
+            >
+              {state.retry === 'sync' ? '重试同步' : '查询状态'}
+            </Button>
+          )}
+          {link && (
+            <Button
+              color="inherit"
+              size="small"
+              onClick={() => navigate('/orders')}
+            >
+              查看订单
+            </Button>
+          )}
+        </>
+      }
+    >
+      {state.message}
+    </Alert>
+  )
+}

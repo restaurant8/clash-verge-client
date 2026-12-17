@@ -3,7 +3,6 @@ import dayjs from 'dayjs'
 import { getProxies, getProxyProviders } from 'tauri-plugin-mihomo-api'
 
 import { showNotice } from '@/services/notice-service'
-import { debugLog } from '@/utils/debug'
 import { isTauriRuntime } from '@/utils/tauri'
 
 export async function copyClashEnv() {
@@ -262,10 +261,6 @@ export async function getClashLogs() {
   }, [])
 }
 
-export async function clearLogs() {
-  return invoke<void>('clear_logs')
-}
-
 export async function getVergeConfig() {
   return invoke<IVergeConfig>('get_verge_config')
 }
@@ -284,27 +279,14 @@ export async function getSystemProxy() {
 
 export async function getAutotemProxy() {
   if (!isTauriRuntime()) {
-    return {
-      enable: false,
-      url: '',
-    }
+    return { enable: false, url: '', owned: false, pacPort: undefined }
   }
-
-  try {
-    debugLog('[API] 开始调用 get_auto_proxy')
-    const result = await invoke<{
-      enable: boolean
-      url: string
-    }>('get_auto_proxy')
-    debugLog('[API] get_auto_proxy 调用成功:', result)
-    return result
-  } catch (error) {
-    console.error('[API] get_auto_proxy 调用失败:', error)
-    return {
-      enable: false,
-      url: '',
-    }
-  }
+  return invoke<{
+    enable: boolean
+    url: string
+    owned: boolean
+    pacPort: number
+  }>('get_auto_proxy')
 }
 
 export async function getAutoLaunchStatus() {

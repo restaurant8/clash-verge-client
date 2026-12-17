@@ -65,9 +65,10 @@ pub fn resolve_setup_async() {
 
         let core_init = AsyncHandler::spawn(|| async {
             init_service_manager().await;
-            init_core_manager().await;
-            init_system_proxy().await;
-            init_system_proxy_guard().await;
+            if let Err(err) = CoreManager::global().init().await {
+                logging!(error, Type::Setup, "内核或系统代理初始化失败: {err}");
+                Handle::notice_message("set_config::error", format!("连接初始化失败，请重试：{err}"));
+            }
         });
 
         let _ = futures::join!(
@@ -92,7 +93,7 @@ pub async fn resolve_reset_async() -> Result<(), anyhow::Error> {
     #[cfg(target_os = "macos")]
     {
         use dns::restore_public_dns;
-        restore_public_dns().await;
+        restore_public_dns().await?;
     }
 
     Ok(())
@@ -166,18 +167,6 @@ pub(super) async fn init_service_manager() {
     if is_service_ipc_path_exists() && SERVICE_MANAGER.init().await.is_ok() {
         logging_error!(Type::Setup, SERVICE_MANAGER.refresh().await);
     }
-}
-
-pub(super) async fn init_core_manager() {
-    logging_error!(Type::Setup, CoreManager::global().init().await);
-}
-
-pub(super) async fn init_system_proxy() {
-    logging_error!(Type::Setup, sysopt::Sysopt::global().update_sysproxy().await);
-}
-
-pub(super) async fn init_system_proxy_guard() {
-    sysopt::Sysopt::global().refresh_guard().await;
 }
 
 pub(super) async fn refresh_tray_menu() {

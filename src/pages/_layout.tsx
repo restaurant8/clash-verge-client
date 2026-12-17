@@ -34,6 +34,7 @@ import { useI18n } from '@/hooks/use-i18n'
 import { useVerge } from '@/hooks/use-verge'
 import { useWindow } from '@/hooks/use-window'
 import { useWindowDecorations } from '@/hooks/use-window'
+import { OrderSync } from '@/pages/xboard/order-sync'
 import { useXboard } from '@/providers/xboard-context'
 import { useThemeMode } from '@/services/states'
 import getSystem from '@/utils/get-system'
@@ -547,7 +548,9 @@ const Layout = () => {
             <div className="the-bar"></div>
             <div className="the-content">
               <BaseErrorBoundary>
-                <Outlet />
+                <OrderSync>
+                  <Outlet />
+                </OrderSync>
               </BaseErrorBoundary>
             </div>
           </div>

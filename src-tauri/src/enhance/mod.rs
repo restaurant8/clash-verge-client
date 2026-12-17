@@ -923,7 +923,7 @@ fn merge_remote_dns_policy(mut config: Mapping, remote_policy: Mapping, enable_d
 
 /// Enhance mode
 /// 返回最终订阅、该订阅包含的键、和script执行的结果
-pub async fn enhance() -> Result<(Mapping, HashSet<String>, HashMap<String, ResultLog>)> {
+pub async fn enhance(remote_dns: Option<&Mapping>) -> Result<(Mapping, HashSet<String>, HashMap<String, ResultLog>)> {
     // gather config values
     let cfg_vals = get_config_values().await;
     let ConfigValues {
@@ -1005,7 +1005,11 @@ pub async fn enhance() -> Result<(Mapping, HashSet<String>, HashMap<String, Resu
     let config = enforce_dns_ipv6(config, dns_ipv6);
 
     // 远程下发的 DNS 策略排在最后,本地设置与手动覆写都顶不掉。
-    let config = apply_remote_dns_policy(config, enable_dns_settings).await;
+    let config = match remote_dns {
+        Some(policy) if policy.is_empty() => config, // Explicit removal, validated before deletion.
+        Some(policy) => merge_remote_dns_policy(config, policy.clone(), enable_dns_settings),
+        None => apply_remote_dns_policy(config, enable_dns_settings).await,
+    };
     // 兼容只提供 nameserver-policy 的订阅:DNS 覆写配置了独立的节点
     // 解析器时,同步生成该解析器实际读取的 proxy-server 策略。
     let config = reconcile_proxy_nameserver_policy(config, enable_dns_settings);

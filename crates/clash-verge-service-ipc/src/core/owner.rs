@@ -1,5 +1,4 @@
 use crate::core::paths::{ServicePaths, service_paths};
-use crate::core::process::{is_process_alive, terminate_process};
 use crate::{IPC_AUTH_EXPECT, IpcCommand};
 use anyhow::{Context, Result, anyhow};
 use kode_bridge::{ClientConfig, IpcHttpClient};
@@ -29,21 +28,9 @@ impl ServiceOwnerGuard {
 
 impl Drop for ServiceOwnerGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-
-            unsafe {
-                platform_lib::flock(self._file.as_raw_fd(), platform_lib::LOCK_UN);
-            }
-        }
-
+        // The OS releases flock / the exclusive Windows handle on close,
+        // including after a crash. Keep the lock file for the next owner.
         let _ = std::fs::remove_file(self.paths.pid_file_path());
-
-        #[cfg(windows)]
-        {
-            let _ = std::fs::remove_file(self.paths.owner_lock_path());
-        }
 
         info!("Released service owner lock: {:?}", self.paths.owner_lock_path());
     }
@@ -70,15 +57,7 @@ pub async fn acquire_service_owner() -> Result<Option<ServiceOwnerGuard>> {
         return Ok(None);
     }
 
-    warn!("Existing service owner is not reachable; cleaning old owner state");
-    if let Some(pid) = old_pid
-        && pid != std::process::id()
-        && is_process_alive(pid)
-    {
-        terminate_process(pid).await;
-    }
-    cleanup_runtime_artifacts(&paths);
-
+    warn!("Owner IPC is not responding, waiting for the exclusive lock without signalling a PID");
     for attempt in 1..=OWNER_REACQUIRE_ATTEMPTS {
         if let Some(guard) = try_acquire_owner_once(&paths)? {
             info!("Acquired service owner lock after cleanup on attempt {}", attempt);
@@ -125,14 +104,17 @@ fn try_acquire_owner_once(paths: &ServicePaths) -> Result<Option<ServiceOwnerGua
 
     #[cfg(windows)]
     {
+        use std::os::windows::fs::OpenOptionsExt as _;
         let file = match OpenOptions::new()
             .read(true)
             .write(true)
-            .create_new(true)
+            .share_mode(0)
+            .create(true)
+            .truncate(false)
             .open(paths.owner_lock_path())
         {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(error) if error.raw_os_error() == Some(32) => return Ok(None), // ERROR_SHARING_VIOLATION
             Err(error) => {
                 return Err(error).with_context(|| format!("failed to create {:?}", paths.owner_lock_path()));
             }
@@ -218,19 +200,5 @@ async fn is_ipc_healthy(paths: &ServicePaths) -> bool {
             warn!("IPC owner health probe failed: {}", error);
             false
         }
-    }
-}
-
-fn cleanup_runtime_artifacts(paths: &ServicePaths) {
-    let _ = std::fs::remove_file(paths.pid_file_path());
-
-    #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(paths.ipc_path());
-    }
-
-    #[cfg(windows)]
-    {
-        let _ = std::fs::remove_file(paths.owner_lock_path());
     }
 }

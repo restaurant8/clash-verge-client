@@ -32,11 +32,10 @@ mod app_init {
     use super::*;
 
     /// Initialize singleton monitoring for other instances
-    pub fn init_singleton_check() -> Result<()> {
+    pub fn init_singleton_check() -> Result<bool> {
         AsyncHandler::block_on(async move {
             logging!(info, Type::Setup, "开始检查单例实例...");
-            server::check_singleton().await?;
-            Ok(())
+            server::check_singleton().await
         })
     }
 
@@ -141,6 +140,9 @@ mod app_init {
             cmd::open_logs_dir,
             cmd::open_web_url,
             cmd::remembered_login,
+            cmd::desktop_session,
+            cmd::captcha_origin,
+            cmd::support_chat,
             crate::core::updater::check_desktop_update,
             crate::core::updater::install_desktop_update,
             cmd::open_core_dir,
@@ -223,8 +225,21 @@ mod app_init {
 }
 
 pub fn run() {
-    if app_init::init_singleton_check().is_err() {
-        return;
+    match app_init::init_singleton_check() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            eprintln!("MuaCloud startup failed: {error}");
+            let port = config::IVerge::get_singleton_port();
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("MuaCloud 启动失败")
+                .set_description(format!(
+                    "本地端口 {port} 无法使用，或已有客户端未响应。请检查托盘中的 MuaCloud，退出旧版后再试。"
+                ))
+                .show();
+            return;
+        }
     }
 
     #[cfg(target_os = "linux")]

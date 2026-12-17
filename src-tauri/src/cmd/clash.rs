@@ -149,40 +149,59 @@ pub async fn save_dns_config(dns_config: Mapping) -> CmdResult {
     Ok(())
 }
 
-/// 保存远程下发的 DNS nameserver-policy
-///
-/// 空 map 表示远程未配置,直接清除本地文件。返回值表示内容是否发生变化,
-/// 未变化时不会重新生成配置(避免每次启动都重启内核)。
+fn runtime_has_dns_policy(config: Option<&Mapping>, policy: &Mapping) -> bool {
+    policy.is_empty()
+        || config
+            .and_then(|config| config.get("dns"))
+            .and_then(|dns| dns.get("nameserver-policy"))
+            .and_then(|rules| rules.as_mapping())
+            .is_some_and(|rules| policy.iter().all(|(key, value)| rules.get(key) == Some(value)))
+}
+
+/// Only persist policies that have passed validation and been applied.
+/// An empty mapping is an explicit clear, not a missing remote field.
 #[tauri::command]
 pub async fn save_remote_dns_policy(policy: Mapping) -> CmdResult<bool> {
-    let policy_path = dirs::app_home_dir()
+    static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = WRITES.lock().await;
+    let path = dirs::app_home_dir()
         .stringify_err()?
         .join(constants::files::REMOTE_DNS_POLICY);
-
-    let yaml_str = if policy.is_empty() {
+    let yaml = if policy.is_empty() {
         Default::default()
     } else {
         yaml_emitter::to_mihomo_config_string(&policy).stringify_err()?
     };
-
-    let current = fs::read_to_string(&policy_path).await.unwrap_or_default();
-    if current.as_str() == yaml_str.as_str() {
+    let current = match fs::read_to_string(&path).await {
+        Ok(value) => value,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(err) => return Err(err.to_string().into()),
+    };
+    // Older versions could persist an unapplied candidate. A matching file
+    // alone cannot prove the active runtime already contains these rules.
+    if current.as_str() == yaml.as_str()
+        && runtime_has_dns_policy(Config::runtime().await.data_arc().config.as_ref(), &policy)
+    {
         return Ok(false);
     }
 
-    if yaml_str.is_empty() {
-        fs::remove_file(&policy_path).await.stringify_err()?;
-        logging!(info, Type::Config, "remote dns policy cleared");
-    } else {
-        fs::write(&policy_path, yaml_str.as_str()).await.stringify_err()?;
-        logging!(info, Type::Config, "remote dns policy saved ({} entries)", policy.len());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let outcome = CoreManager::global()
+            .apply_remote_dns_policy(&policy, &path, &yaml)
+            .await
+            .stringify_err()?;
+        match outcome {
+            ValidationOutcome::Valid => {
+                handle::Handle::refresh_clash();
+                return Ok(true);
+            }
+            ValidationOutcome::Busy if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            other => return Err(format!("远程 DNS 策略未生效: {other}").into()),
+        }
     }
-
-    // 内核未启动时重生成会失败;策略已落盘,下次生成配置时照样生效。
-    logging_error!(Type::Config, CoreManager::global().update_config_checked().await);
-    handle::Handle::refresh_clash();
-
-    Ok(true)
 }
 
 /// 应用或撤销DNS配置
@@ -293,4 +312,19 @@ pub async fn validate_dns_config() -> CmdResult<ValidationOutcome> {
 pub async fn get_clash_logs() -> CmdResult<Vec<CompactString>> {
     let logs = CoreManager::global().get_clash_logs().await.unwrap_or_default();
     Ok(logs)
+}
+
+#[cfg(test)]
+mod dns_policy_tests {
+    use super::*;
+    #[test]
+    fn file_equality_does_not_hide_an_unapplied_policy() -> anyhow::Result<()> {
+        let config: Mapping = serde_yaml_ng::from_str("dns:\n  nameserver-policy:\n    a: 1.1.1.1\n    b: 8.8.8.8")?;
+        let current = serde_yaml_ng::from_str("a: 1.1.1.1")?;
+        let changed = serde_yaml_ng::from_str("a: 8.8.8.8")?;
+        assert!(runtime_has_dns_policy(Some(&config), &current));
+        assert!(!runtime_has_dns_policy(Some(&config), &changed));
+        assert!(!runtime_has_dns_policy(None, &current));
+        Ok(())
+    }
 }

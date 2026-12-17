@@ -29,10 +29,10 @@ import {
   formatDateTime,
   orderStatusText,
 } from '@/services/xboard/format'
-import { getPaymentId, getTradeNo } from '@/services/xboard/order'
+import { orderAmount, getTradeNo } from '@/services/xboard/order'
 import type { XboardRecord } from '@/services/xboard/types'
 
-import { PaymentChoice, RefreshButton } from './commerce'
+import { CheckoutNotice, PaymentChoice, RefreshButton } from './commerce'
 import { useOrderCheckout } from './use-order-checkout'
 import { periodLabel, usePaymentChoice } from './use-payment-choice'
 
@@ -49,7 +49,7 @@ const isPaidOrderStatus = (status: string) =>
   status === 'completed'
 
 const isZeroAmount = (order: XboardRecord) =>
-  order.total_amount === 0 || order.total_amount === '0'
+  orderAmount(order.total_amount) === 0
 
 const isPayableOrder = (order: XboardRecord) => {
   return isPendingOrderStatus(getOrderStatus(order))
@@ -234,14 +234,19 @@ const OrdersPage = () => {
   const [busyAction, setBusyAction] = useState<
     'pay' | 'cancel' | 'refresh' | null
   >(null)
+  const [payTarget, setPayTarget] = useState<XboardRecord | null>(null)
   const [cancelTarget, setCancelTarget] = useState<XboardRecord | null>(null)
   const [message, setMessage] = useState('')
   const [messageType, setMessageType] = useState<'success' | 'error' | 'info'>(
     'info',
   )
 
+  const { tracker, state: checkoutState } = useOrderCheckout()
+
   // The user may have left the checkout screen to pay in a browser.
   useMount(() => {
+    if (!session) return
+    void tracker.resume()
     void Promise.all([loadOrders(true), loadPlans()]).catch(() => {
       setMessageType('error')
       setMessage('订单或支付方式加载失败，请刷新后重试。')
@@ -264,8 +269,6 @@ const OrdersPage = () => {
   const payment = usePaymentChoice(resourceCache.payments)
   const selectedPaymentValue = payment.value
 
-  const checkoutFlow = useOrderCheckout(setMessage, setMessageType)
-
   const continuePay = useLockFn(async (order: XboardRecord) => {
     if (!session) return
     const tradeNo = orderNumber(order)
@@ -273,19 +276,16 @@ const OrdersPage = () => {
     setBusyTradeNo(tradeNo)
     setBusyAction('pay')
     setMessageType('info')
-    setMessage('正在发起支付')
+    setMessage('')
     try {
-      const paymentId =
-        selectedPaymentValue ||
-        getPaymentId(order.payment) ||
-        String(order.payment_id ?? order.method ?? '')
-
-      if (!paymentId && !isZeroAmount(order)) {
+      const free = isZeroAmount(order)
+      if (orderAmount(order.total_amount) === undefined) {
+        throw new Error('暂时无法确认应付金额，请刷新订单。')
+      }
+      if (!free && !selectedPaymentValue) {
         throw new Error('暂无可用支付方式，请刷新订单或联系客服。')
       }
-
-      const submit = checkoutFlow.begin()
-      await submit(tradeNo, isZeroAmount(order) ? '' : paymentId)
+      await tracker.continuePayment(tradeNo, free ? '' : selectedPaymentValue)
     } catch (error) {
       setMessageType('error')
       setMessage(
@@ -305,7 +305,8 @@ const OrdersPage = () => {
     setBusyAction('cancel')
     try {
       await client.cancelOrder(session.authData, tradeNo)
-      checkoutFlow.stop()
+      if (!tracker.active()) return
+      tracker.canceled(tradeNo)
       setMessageType('success')
       setMessage(`订单 ${tradeNo} 已提交取消`)
       await loadOrders(true).catch(() => {
@@ -324,7 +325,7 @@ const OrdersPage = () => {
   const refreshOrders = useLockFn(async () => {
     setBusyAction('refresh')
     try {
-      await Promise.all([loadOrders(true), loadPlans(true)])
+      await Promise.all([loadOrders(true), loadPlans(true), tracker.resume()])
       setMessage('')
     } catch {
       setMessageType('error')
@@ -342,7 +343,7 @@ const OrdersPage = () => {
     )
   }
 
-  const busy = busyAction !== null
+  const busy = busyAction !== null || checkoutState.busy
   return (
     <XboardPage
       title="我的订单"
@@ -361,11 +362,14 @@ const OrdersPage = () => {
       }
     >
       <Stack spacing={2}>
+        <CheckoutNotice />
         {message && <Alert severity={messageType}>{message}</Alert>}
 
         {pending.map((order, index) => {
           const tradeNo = orderNumber(order)
           const free = isZeroAmount(order)
+          const settled =
+            checkoutState.tradeNo === tradeNo && checkoutState.retry !== 'check'
           return (
             <XboardPanel key={tradeNo || index}>
               <OrderSummary order={order} currency={currency} />
@@ -392,7 +396,7 @@ const OrdersPage = () => {
                 )}
                 <Button
                   color="inherit"
-                  disabled={busy || !tradeNo}
+                  disabled={busy || !tradeNo || settled}
                   startIcon={
                     busyTradeNo === tradeNo && busyAction === 'cancel' ? (
                       <CircularProgress color="inherit" size={16} />
@@ -413,9 +417,12 @@ const OrdersPage = () => {
                   }
                   sx={{ minHeight: 40, px: 2.75 }}
                   disabled={
-                    busy || !tradeNo || (!selectedPaymentValue && !free)
+                    busy ||
+                    !tradeNo ||
+                    settled ||
+                    (!selectedPaymentValue && !free)
                   }
-                  onClick={() => void continuePay(order)}
+                  onClick={() => setPayTarget(order)}
                 >
                   {free ? '确认开通' : '继续支付'}
                 </Button>
@@ -453,6 +460,48 @@ const OrdersPage = () => {
             />
           ))}
       </Stack>
+      <Dialog
+        open={Boolean(payTarget)}
+        onClose={() => setPayTarget(null)}
+        fullWidth
+        maxWidth="xs"
+      >
+        <DialogTitle>
+          {payTarget && isZeroAmount(payTarget)
+            ? '确认开通套餐？'
+            : '确认尚未付款？'}
+        </DialogTitle>
+        <DialogContent>
+          {payTarget && (
+            <Typography
+              sx={{ overflowWrap: 'anywhere', fontWeight: 600, mb: 1 }}
+            >
+              {orderName(payTarget)} · {orderNumber(payTarget)}
+            </Typography>
+          )}
+          <Typography variant="body2" color="text.secondary">
+            {payTarget && isZeroAmount(payTarget)
+              ? '这笔订单无需付款，将先向服务器核对订单状态。'
+              : '如果已经付款，请返回查询状态。继续后将先查单，仍待付款时会重新发起支付。'}
+          </Typography>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setPayTarget(null)}>返回</Button>
+          <Button
+            variant="contained"
+            disableElevation
+            disabled={busy}
+            onClick={() => {
+              if (payTarget) void continuePay(payTarget)
+              setPayTarget(null)
+            }}
+          >
+            {payTarget && isZeroAmount(payTarget)
+              ? '确认申请'
+              : '确认未付款，继续支付'}
+          </Button>
+        </DialogActions>
+      </Dialog>
       <Dialog
         open={Boolean(cancelTarget)}
         onClose={() => setCancelTarget(null)}

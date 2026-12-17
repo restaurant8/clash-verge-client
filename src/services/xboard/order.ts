@@ -1,19 +1,30 @@
 import type { XboardOrderCheckoutResult, XboardRecord } from './types'
 
 export const getTradeNo = (order: unknown) => {
-  if (typeof order === 'string' || typeof order === 'number') {
-    return String(order)
-  }
+  const record = order as XboardRecord | undefined
+  const value =
+    typeof order === 'object'
+      ? (record?.trade_no ??
+        record?.tradeNo ??
+        record?.data?.trade_no ??
+        record?.data?.tradeNo)
+      : order
+  return typeof value === 'string' ||
+    (typeof value === 'number' && Number.isSafeInteger(value))
+    ? String(value).trim()
+    : ''
+}
 
-  const record =
-    order && typeof order === 'object' ? (order as XboardRecord) : {}
-  return String(
-    record.trade_no ??
-      record.tradeNo ??
-      record.data?.trade_no ??
-      record.data?.tradeNo ??
-      '',
+// Only explicit nonnegative minor-unit values are valid. Number(null) would
+// otherwise turn an unavailable period or an incomplete order into a free one.
+export const orderAmount = (value: unknown) => {
+  if (
+    typeof value !== 'number' &&
+    !(typeof value === 'string' && /^\d+(?:\.0+)?$/.test(value.trim()))
   )
+    return undefined
+  const amount = Number(value)
+  return Number.isSafeInteger(amount) && amount >= 0 ? amount : undefined
 }
 
 export const getPaymentId = (payment: unknown) => {
@@ -52,14 +63,22 @@ export const getPaymentLabel = (payment: XboardRecord | undefined) => {
 
 export const getUsablePayments = (payments: XboardRecord[]) =>
   payments.filter((payment) => {
-    const enabled =
-      payment.enable ??
-      payment.enabled ??
-      payment.status ??
-      payment.is_enabled ??
-      payment.available
-
-    return getPaymentId(payment) && enabled !== false && enabled !== 0
+    if (!getPaymentId(payment)) return false
+    // XBoard's standard endpoint omits flags and lists enabled methods only.
+    return ['enable', 'enabled', 'status', 'is_enabled', 'available'].every(
+      (key) => {
+        const value = payment[key]
+        return (
+          value === undefined ||
+          value === true ||
+          value === 1 ||
+          (typeof value === 'string' &&
+            ['1', 'true', 'enabled', 'active', 'on'].includes(
+              value.trim().toLowerCase(),
+            ))
+        )
+      },
+    )
   })
 
 export const findPaymentById = (payments: XboardRecord[], id: string) =>

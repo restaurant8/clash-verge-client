@@ -10,71 +10,51 @@ export type XboardNameserverPolicy = Record<string, string | string[]>
 // and overwrite the newest remote policy.
 let policyWriteQueue: Promise<boolean> = Promise.resolve(false)
 
-const normalizeServers = (raw: unknown): string | string[] | undefined => {
-  const servers = (Array.isArray(raw) ? raw.join(',') : String(raw ?? ''))
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean)
-
-  if (servers.length === 0) return undefined
-  return servers.length === 1 ? servers[0] : servers
-}
-
-/**
- * 解析远程下发的 nameserver-policy,两种写法都支持:
- *
- *   JSON   `{"snejsat.baidu.com":"https://xxx.alidns.com/dns-query"}`
- *   键值对 `snejsat.baidu.com=https://xxx.alidns.com/dns-query;+.foo.com=8.8.8.8`
- *
- * 条目之间用 `;` 或换行分隔;同一域名要指定多个上游时,上游之间用 `,` 分隔。
- */
-export const parseNameserverPolicy = (raw: unknown): XboardNameserverPolicy => {
-  const policy: XboardNameserverPolicy = {}
-
-  const collect = (domain: unknown, servers: unknown) => {
-    const key = String(domain ?? '').trim()
-    const value = normalizeServers(servers)
-    if (!key || value === undefined) return
-    policy[key] = value
-  }
-
-  const collectObject = (input: Record<string, unknown>) => {
-    Object.entries(input).forEach(([domain, servers]) =>
-      collect(domain, servers),
-    )
-  }
-
-  if (raw && typeof raw === 'object') {
-    collectObject(raw as Record<string, unknown>)
-    return policy
-  }
-
-  const text = String(raw ?? '').trim()
-  if (!text) return policy
-
-  if (text.startsWith('{')) {
-    try {
-      const parsed: unknown = JSON.parse(text)
-      if (parsed && typeof parsed === 'object') {
-        collectObject(parsed as Record<string, unknown>)
-        return policy
+// Missing / blank config is the app's startup default. Only an explicit
+// empty object clears an existing policy. Reject partial or malformed data as
+// a whole to avoid silently dropping rules from the last working policy.
+export const parseNameserverPolicy = (
+  raw: unknown,
+): XboardNameserverPolicy | null => {
+  let entries: [string, unknown][]
+  if (typeof raw === 'string') {
+    const text = raw.trim()
+    if (!text) return null
+    if (text.startsWith('{')) {
+      try {
+        return parseNameserverPolicy(JSON.parse(text))
+      } catch {
+        return null
       }
-    } catch {
-      console.warn('[Xboard] invalid dns_nameserver_policy JSON, ignored')
-      return policy
     }
+    entries = []
+    for (const part of text.split(/[;\n]/)) {
+      if (!part.trim()) continue
+      const index = part.indexOf('=')
+      if (index <= 0) return null
+      entries.push([part.slice(0, index), part.slice(index + 1)])
+    }
+    if (!entries.length) return null
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    entries = Object.entries(raw)
+  } else {
+    return null
   }
 
-  text
-    .split(/[;\n]/)
-    .map((entry) => entry.trim())
-    .filter(Boolean)
-    .forEach((entry) => {
-      const index = entry.indexOf('=')
-      if (index <= 0) return
-      collect(entry.slice(0, index), entry.slice(index + 1))
-    })
-
+  const policy: XboardNameserverPolicy = Object.create(null)
+  for (const [domain, value] of entries) {
+    const key = domain.trim()
+    const values = Array.isArray(value) ? value : [value]
+    if (!key || !values.length || values.some((v) => typeof v !== 'string')) {
+      return null
+    }
+    const servers = values
+      .join(',')
+      .split(',')
+      .map((item) => item.trim())
+    if (servers.some((server) => !server)) return null
+    policy[key] = servers.length === 1 ? servers[0] : servers
+  }
   return policy
 }
 
@@ -86,6 +66,10 @@ export const pushNameserverPolicy = async (raw: unknown): Promise<boolean> => {
   if (!isTauriRuntime()) return false
 
   const policy = parseNameserverPolicy(raw)
+  if (!policy) {
+    if (raw) console.warn('[Xboard] invalid DNS policy ignored')
+    return false
+  }
   const write = policyWriteQueue.then(() =>
     invoke<boolean>('save_remote_dns_policy', { policy }),
   )

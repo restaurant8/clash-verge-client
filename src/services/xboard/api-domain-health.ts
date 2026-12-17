@@ -58,3 +58,34 @@ export const clearApiCdnFailure = (domain: string) => {
   delete state[key]
   writeCooldowns()
 }
+
+// Domains can arrive as a nested list after the remote config is cached.
+// Do not let a list turn into a comma-separated host, or accept userinfo.
+export const apiOrigins = (...values: unknown[]): string[] => {
+  const result = new Set<string>()
+  const add = (item: unknown) => {
+    if (Array.isArray(item)) {
+      item.forEach(add)
+      return
+    }
+    if (typeof item !== 'string') return
+    for (const raw of item.split(';')) {
+      const name = raw.trim()
+      if (!name || /[\s,\\?#@]/.test(name) || name.startsWith('/')) continue
+      try {
+        const url = new URL(name.includes('://') ? name : 'https://' + name)
+        if (
+          url.protocol === 'https:' &&
+          !url.username &&
+          !url.password &&
+          url.pathname === '/'
+        )
+          result.add(url.origin)
+      } catch {
+        /* ignore malformed remote addresses */
+      }
+    }
+  }
+  values.forEach(add)
+  return [...result]
+}

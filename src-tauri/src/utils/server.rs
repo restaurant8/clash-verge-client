@@ -1,6 +1,5 @@
 use super::resolve;
 use crate::{
-    cmd::is_port_in_use,
     config::{Config, DEFAULT_PAC, IVerge},
     module::lightweight,
     process::AsyncHandler,
@@ -24,35 +23,55 @@ struct QueryParam {
 // 关闭 embedded server 的信号发送端
 static SHUTDOWN_SENDER: OnceCell<Mutex<Option<oneshot::Sender<()>>>> = OnceCell::new();
 
-/// check whether there is already exists
-pub async fn check_singleton() -> Result<()> {
+static LISTENER: Mutex<Option<std::net::TcpListener>> = Mutex::new(None);
+const INSTANCE_ID: &str = "com.muacloud.client:desktop";
+
+fn is_deep_link(value: &str) -> bool {
+    tauri::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "muacloud" | "muacloud-client"))
+}
+
+/// Reserve the listener before startup. Only terminate silently after another
+/// MuaCloud instance acknowledges the request. Never forward a URL to an
+/// unrecognised listener or an HTTP redirect.
+pub async fn check_singleton() -> Result<bool> {
     let port = IVerge::get_singleton_port();
-    if is_port_in_use(port) {
-        let client = ClientBuilder::new().timeout(Duration::from_millis(500)).build()?;
-        // 需要确保 Send
-        #[allow(clippy::needless_collect)]
-        let argvs: Vec<std::string::String> = std::env::args().collect();
-        if argvs.len() > 1 {
-            #[cfg(not(target_os = "macos"))]
-            {
-                let param = argvs[1].as_str();
-                if param.starts_with("clash:") {
-                    client
-                        .get(format!("http://127.0.0.1:{port}/commands/scheme?param={param}"))
-                        .send()
-                        .await?;
-                }
-            }
-        } else {
-            client
-                .get(format!("http://127.0.0.1:{port}/commands/visible"))
-                .send()
-                .await?;
+    match std::net::TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => {
+            listener.set_nonblocking(true)?;
+            *LISTENER.lock() = Some(listener);
+            return Ok(true);
         }
-        logging!(error, Type::Window, "failed to setup singleton listen server");
-        bail!("app exists");
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+        Err(error) => return Err(error.into()),
     }
-    Ok(())
+
+    let client = ClientBuilder::new()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let base = format!("http://127.0.0.1:{port}/commands");
+    let identity = client.get(format!("{base}/identity")).send().await?;
+    if !identity.status().is_success()
+        || identity.content_length() != Some(INSTANCE_ID.len() as u64)
+        || identity.text().await? != INSTANCE_ID
+    {
+        bail!("端口被其他程序占用，未转发链接");
+    }
+    let link = std::env::args().skip(1).find(|arg| is_deep_link(arg));
+    let request = if let Some(param) = link {
+        client
+            .get(format!("{base}/scheme"))
+            .header("X-MuaCloud-Instance", INSTANCE_ID)
+            .query(&[("param", param)])
+    } else {
+        client.get(format!("{base}/visible"))
+    };
+    let response = request.send().await.map_err(|_| anyhow::anyhow!("客户端唤醒超时"))?;
+    if !response.status().is_success() || response.text().await? != "ok" {
+        bail!("客户端未确认唤醒");
+    }
+    Ok(false)
 }
 
 /// The embed server only be used to implement singleton process
@@ -63,8 +82,11 @@ pub fn embed_server() {
     SHUTDOWN_SENDER
         .set(Mutex::new(Some(shutdown_tx)))
         .expect("failed to set shutdown signal for embedded server");
-    let port = IVerge::get_singleton_port();
-
+    let Some(listener) = LISTENER.lock().take() else {
+        logging!(error, Type::Setup, "缺少已保留的本地监听端口");
+        return;
+    };
+    let identity = warp::path!("commands" / "identity").map(|| INSTANCE_ID.to_owned());
     let visible = warp::path!("commands" / "visible").and_then(|| async {
         logging!(info, Type::Window, "检测到从单例模式恢复应用窗口");
         if !lightweight::exit_lightweight_mode().await {
@@ -101,6 +123,7 @@ pub fn embed_server() {
 
     // Use map instead of and_then to avoid Send issues
     let scheme = warp::path!("commands" / "scheme")
+        .and(warp::header::exact("x-muacloud-instance", INSTANCE_ID))
         .and(warp::query::<QueryParam>())
         .and_then(|query: QueryParam| async move {
             AsyncHandler::spawn(|| async move {
@@ -112,12 +135,16 @@ pub fn embed_server() {
             ))
         });
 
-    let commands = visible.or(scheme).or(pac);
+    let captcha = warp::path!("captcha").map(|| warp::reply::html(include_str!("captcha.html").to_owned()));
+    let commands = identity.or(visible).or(scheme).or(pac).or(captcha);
 
     AsyncHandler::spawn(move || async move {
+        let Ok(incoming) = tokio::net::TcpListener::from_std(listener) else {
+            logging!(error, Type::Setup, "本地监听端口初始化失败");
+            return;
+        };
         warp::serve(commands)
-            .bind(([127, 0, 0, 1], port))
-            .await
+            .incoming(incoming)
             .graceful(async {
                 shutdown_rx.await.ok();
             })
@@ -132,5 +159,20 @@ pub fn shutdown_embedded_server() {
         && let Some(sender) = sender.lock().take()
     {
         sender.send(()).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_forward_registered_schemes() {
+        for scheme in ["muacloud", "muacloud-client"] {
+            assert!(super::is_deep_link(&format!(
+                "{scheme}://install-config?url=https%3A%2F%2Fexample.test"
+            )));
+        }
+        for bad in ["clash://install-config", "--silent", "https://example.test"] {
+            assert!(!super::is_deep_link(bad));
+        }
     }
 }

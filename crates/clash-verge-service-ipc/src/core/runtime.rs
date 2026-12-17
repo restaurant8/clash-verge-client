@@ -8,6 +8,8 @@ use tracing::warn;
 pub(super) struct CoreRuntimeRecord {
     pub(super) pid: u32,
     pub(super) ipc_path: String,
+    #[serde(default)]
+    pub(super) identity: Option<super::process::ProcessIdentity>,
 }
 
 pub(super) async fn write_core_runtime_record(record: &CoreRuntimeRecord) -> Result<()> {
@@ -77,7 +79,11 @@ pub(super) async fn cleanup_core_socket(path: &str) {
     #[cfg(unix)]
     {
         let path = std::path::Path::new(path);
-        if path.exists() {
+        use std::os::unix::fs::FileTypeExt as _;
+        if tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|m| m.file_type().is_socket())
+        {
             let _ = tokio::fs::remove_file(path).await;
         }
     }

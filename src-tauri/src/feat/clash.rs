@@ -89,6 +89,7 @@ fn after_change_clash_mode() {
 /// mihomo `/configs` PATCH 失败时返回 `Err`，以便命令层把失败上抛给前端。
 /// （此前该函数吞掉错误并始终视为成功，导致 UI 误判"切换成功"、看似"切不动"。）
 pub async fn change_clash_mode(mode: String) -> Result<(), String> {
+    let _lock = super::config::CLASH_PATCH_LOCK.lock().await;
     let mut mapping = Mapping::new();
     mapping.insert(Value::from("mode"), Value::from(mode.as_str()));
     // Convert YAML mapping to JSON Value

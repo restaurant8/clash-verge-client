@@ -10,7 +10,11 @@ Useful local commands:
 
 ```bash
 pnpm install --frozen-lockfile
+pnpm run prebuild
+node --test tests/*.test.mjs
 pnpm run web:build
+cargo test --workspace --locked
+cargo clippy --workspace --locked --all-targets
 pnpm tauri build
 ```
 
@@ -18,4 +22,4 @@ pnpm tauri build
 
 The project release workflow is `.github/workflows/muacloud-release-desktop.yml`.
 
-It builds Windows and macOS desktop artifacts and uploads them to a GitHub draft Release. Optional Telegram upload support is intentionally disabled by default.
+A version tag runs the client tests and builds Windows x64 and both macOS architectures. After checking updater signatures and the manifest it publishes to the public download repository. A manual build with signing disabled only creates artifacts. Telegram upload is disabled by default. The third-party distribution server is updated separately.

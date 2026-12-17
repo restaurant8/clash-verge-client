@@ -1,67 +1,79 @@
 #!/bin/bash
+# The caller sets cwd to a private directory in the user's app data.
+set -euo pipefail
+export LC_ALL=C
+umask 077
+state=original-dns.v2
+target=114.114.114.114
 
-# 验证IPv4地址格式
-function is_valid_ipv4() {
-    local ip=$1
-    local IFS='.'
-    local -a octets
-
-    [[ ! $ip =~ ^([0-9]+\.){3}[0-9]+$ ]] && return 1
-    read -r -a octets <<<"$ip"
-    [ "${#octets[@]}" -ne 4 ] && return 1
-
-    for octet in "${octets[@]}"; do
-        if ! [[ "$octet" =~ ^[0-9]+$ ]] || ((octet < 0 || octet > 255)); then
-            return 1
-        fi
-    done
-    return 0
+service_name() {
+    [[ $1 =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+    local name
+    name=$(scutil <<<"show Setup:/Network/Service/$1" |
+        awk '/^[[:space:]]*UserDefinedName : / {sub(/^[[:space:]]*UserDefinedName : /, ""); print; exit}') || return 1
+    [[ -n $name ]] || return 1
+    printf '%s\n' "$name"
 }
 
-# 验证IPv6地址格式
-function is_valid_ipv6() {
-    local ip=$1
-    if [[ ! $ip =~ ^([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}$ ]] &&
-        [[ ! $ip =~ ^(([0-9a-fA-F]{0,4}:){0,7}:|(:[0-9a-fA-F]{0,4}:){0,6}:[0-9a-fA-F]{0,4})$ ]]; then
-        return 1
+read_dns() {
+    local result address
+    result=$(networksetup -getdnsservers "$1") || return 1
+    if [[ $result == "There aren't any DNS Servers set on $1." ]]; then
+        echo empty
+        return
     fi
-    return 0
+    # Unknown output or a diagnostic is never equivalent to DHCP defaults.
+    while IFS= read -r address; do
+        [[ $address =~ ^[0-9a-fA-F:.]+(%[a-zA-Z0-9_-]+)?$ ]] || return 1
+    done <<< "$result"
+    printf '%s\n' "$result"
 }
 
-# 验证IP地址是否为有效的IPv4或IPv6
-function is_valid_ip() {
-    is_valid_ipv4 "$1" || is_valid_ipv6 "$1"
-}
-
-# 检查参数
-[ $# -lt 1 ] && echo "Usage: $0 <IP address>" && exit 1
-! is_valid_ip "$1" && echo "$1 is not a valid IP address." && exit 1
-
-# 获取网络接口和硬件端口
-nic=$(route -n get default | grep "interface" | awk '{print $2}')
-# 从网络服务列表中获取硬件端口
-hardware_port=$(networksetup -listnetworkserviceorder | awk -v dev="$nic" '
-    /^\([0-9]+\) /{port=$0; sub(/^\([0-9]+\) /, "", port)} 
-    /\(Hardware Port:/{interface=$NF;sub(/\)/, "", interface); if (interface == dev) {print port; exit}}
-')
-
-# 获取当前DNS设置
-original_dns=$(networksetup -getdnsservers "$hardware_port")
-
-# 检查当前DNS设置是否有效
-is_valid_dns=false
-for ip in $original_dns; do
-    ip=$(echo "$ip" | tr -d '[:space:]')
-    if [ -n "$ip" ] && (is_valid_ipv4 "$ip" || is_valid_ipv6 "$ip"); then
-        is_valid_dns=true
-        break
+restore_dns() {
+    [[ -f $state ]] || return 0
+    local uuid name current original
+    local -a servers=()
+    uuid=$(head -n 1 "$state")
+    name=$(service_name "$uuid")
+    original=$(tail -n +2 "$state")
+    [[ -n $original ]] || return 1
+    current=$(read_dns "$name")
+    if [[ $current != "$original" ]]; then
+        # Do not overwrite external changes made after the snapshot.
+        [[ $current == "$target" ]] || return 1
+        while IFS= read -r address; do
+            [[ $address == empty || $address =~ ^[0-9a-fA-F:.]+(%[a-zA-Z0-9_-]+)?$ ]] || return 1
+            servers+=("$address")
+        done <<< "$original"
+        networksetup -setdnsservers "$name" "${servers[@]}"
+        current=$(read_dns "$name")
+        [[ $current == "$original" ]] || return 1
     fi
-done
+    rm -- "$state"
+}
 
-# 更新DNS设置
-if [ "$is_valid_dns" = false ]; then
-    echo "empty" >.original_dns.txt
-else
-    echo "$original_dns" >.original_dns.txt
+if [[ ${1:-} == --restore ]]; then
+    restore_dns
+    exit 0
 fi
-networksetup -setdnsservers "$hardware_port" "$1"
+[[ ${1:-} == "$target" ]] || exit 1
+
+uuid=$(scutil <<<"show State:/Network/Global/IPv4" |
+    awk '/PrimaryService :/ {print $3; exit}')
+name=$(service_name "$uuid")
+if [[ -f $state ]]; then
+    saved=$(head -n 1 "$state")
+    if [[ $saved == "$uuid" && $(read_dns "$name") == "$target" ]]; then
+        exit 0
+    fi
+    restore_dns
+fi
+original=$(read_dns "$name")
+[[ $original != "$target" ]] || exit 0
+tmp=$(mktemp "./$state.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+printf '%s\n%s\n' "$uuid" "$original" > "$tmp"
+mv -- "$tmp" "$state"
+networksetup -setdnsservers "$name" "$target"
+current=$(read_dns "$name")
+[[ $current == "$target" ]]

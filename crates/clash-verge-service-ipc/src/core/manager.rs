@@ -228,6 +228,7 @@ async fn write_runtime_record_for_config(pid: Option<u32>, config: &ClashConfig,
         && let Err(error) = write_core_runtime_record(&CoreRuntimeRecord {
             pid,
             ipc_path: config.core_config.core_ipc_path.clone(),
+            identity: super::process::capture_identity(pid, &config.core_config.core_path),
         })
         .await
     {

@@ -97,6 +97,15 @@ impl Config {
         let validation_result = Self::generate_and_validate().await?;
 
         if let Some((msg_type, msg_content)) = validation_result {
+            // The minimal fallback is for recovery, not for routing user
+            // traffic through a profile that failed validation.
+            let verge = Self::verge().await;
+            verge.edit_draft(|config| {
+                config.enable_system_proxy = Some(false);
+                config.enable_tun_mode = Some(false);
+            });
+            verge.apply();
+            logging_error!(Type::Config, verge.data_arc().save_file().await);
             sleep(timing::STARTUP_ERROR_DELAY).await;
             handle::Handle::notice_message(msg_type, msg_content);
         }
@@ -201,7 +210,11 @@ impl Config {
     }
 
     pub async fn generate() -> Result<()> {
-        let (mut config, exists_keys, logs) = enhance::enhance().await?;
+        Self::generate_with_dns_policy(None).await
+    }
+
+    pub(crate) async fn generate_with_dns_policy(policy: Option<&Mapping>) -> Result<()> {
+        let (mut config, exists_keys, logs) = enhance::enhance(policy).await?;
 
         sanitize_tunnels_proxy(&mut config);
 
@@ -242,7 +255,7 @@ impl Config {
         logging!(info, Type::Config, "save all draft data");
         let save_clash_task = AsyncHandler::spawn(|| async {
             let clash = Self::clash().await;
-            clash.apply();
+            // Never promote an unvalidated or in-flight Clash draft during exit.
             logging_error!(Type::Config, clash.data_arc().save_config().await);
         });
 

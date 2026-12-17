@@ -53,10 +53,23 @@ fn extract_subscription_info(link_parsed: &Url) -> Option<(std::string::String, 
 
 fn extract_subscription_url(link_parsed: &Url) -> Option<std::string::String> {
     let query = link_parsed.query()?;
-    let prefix = "url=";
-    let pos = query.find(prefix)?;
-    let raw_url = query[pos + prefix.len()..].trim();
-    Some(decode_subscription_url(raw_url))
+    let mut pairs = query.split('&');
+    let value = pairs.find_map(|part| part.strip_prefix("url="))?.trim();
+    // Legacy senders leave the nested URL unescaped. Keep its query parameters,
+    // but stop at the outer name. An encoded URL always occupies a single pair.
+    let mut url = decode_subscription_url(value);
+    if value.starts_with("https://") || value.starts_with("http://") {
+        for pair in pairs.take_while(|part| !part.starts_with("name=")) {
+            url.push('&');
+            url.push_str(pair);
+        }
+    }
+    let parsed = Url::parse(&url).ok()?;
+    (matches!(parsed.scheme(), "https" | "http")
+        && parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none())
+    .then_some(url)
 }
 
 fn decode_subscription_url(raw_url: &str) -> std::string::String {
@@ -114,9 +127,9 @@ async fn import_subscription(url: &str, name: Option<&String>) {
 async fn fetch_profile_item(url: &str, name: Option<&String>) -> Option<PrfItem> {
     match PrfItem::from_url(url, name, None, None).await {
         Ok(item) => Some(item),
-        Err(e) => {
-            logging!(error, Type::Config, "failed to parse profile from url: {:?}", e);
-            handle::Handle::notice_message("import_sub_url::error", e.to_string());
+        Err(_) => {
+            logging!(error, Type::Config, "failed to fetch or parse subscription");
+            handle::Handle::notice_message("import_sub_url::error", "订阅下载或解析失败，请检查订阅地址");
             None
         }
     }
@@ -155,5 +168,24 @@ async fn refresh_core_config() {
             logging!(error, Type::Config, "Apply config error: {}", err);
             handle::Handle::notice_message("update_failed", format!("{err}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod deep_link_tests {
+    use super::*;
+    #[test]
+    fn preserves_subscription_url_and_separates_display_name() -> Result<()> {
+        for raw in [
+            "muacloud://install-config?url=https%3A%2F%2Fexample.test%2Fsub%3Fa%3D1%26b%3D2&name=demo",
+            "muacloud-client://install-config?name=demo&url=https://example.test/sub?a=1&b=2",
+        ] {
+            let link = Url::parse(raw)?;
+            let (url, name) = extract_subscription_info(&link).ok_or_else(|| anyhow::anyhow!("missing URL"))?;
+            assert_eq!(url, "https://example.test/sub?a=1&b=2");
+            assert_eq!(name.as_deref(), Some("demo"));
+        }
+        assert!(extract_subscription_info(&Url::parse("muacloud://config?noturl=https://example.test")?).is_none());
+        Ok(())
     }
 }

@@ -26,7 +26,7 @@ pub(crate) fn start(app: tauri::AppHandle) {
                 return;
             }
             match timeout(Duration::from_secs(5), &mut received).await {
-                Ok(Ok(())) => continue,
+                Ok(Ok(())) => {}
                 Ok(Err(_)) => return,
                 Err(_) if Handle::global().is_exiting() => return,
                 Err(_) => {

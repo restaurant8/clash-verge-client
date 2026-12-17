@@ -10,13 +10,25 @@ import {
   restartCore,
   saveProfileFile,
   startCore,
+  stopCore,
 } from '@/services/cmds'
 
 import type { XboardApiClient } from './api'
+import {
+  clearSubscriptionSyncAt,
+  readSubscriptionSyncAt,
+  writeSubscriptionSyncAt,
+} from './session'
 import type { XboardRemoteConfig, XboardRecord } from './types'
 
 const XBOARD_PROFILE_UID = 'xboard-subscription-profile'
 const XBOARD_PROFILE_DESC = '由云端订阅服务生成，连接前会重新校验套餐和节点。'
+const SUBSCRIPTION_SYNC_COOLDOWN_MS = 2 * 60 * 60 * 1000
+
+// A user's own profile can have exactly the same name, URL or auto-update setting.
+export const isManagedXboardProfile = (item: IProfileItem) =>
+  item.uid === XBOARD_PROFILE_UID ||
+  (item.type === 'local' && item.desc === XBOARD_PROFILE_DESC)
 
 const numberValue = (value: unknown) => {
   const parsed = Number(value ?? 0)
@@ -41,176 +53,188 @@ const buildProfileOption = (
   allow_auto_update: false,
 })
 
-const findXboardProfile = (
+type CheckSession = () => void
+
+// A native command cannot be revoked once sent. Keep mutations (including
+// logout cleanup) ordered, but never hold this queue during an HTTP download.
+let mutations = Promise.resolve()
+
+function runProfileMutation<T>(check: CheckSession, action: () => Promise<T>) {
+  const task = mutations.then(async () => {
+    check()
+    const value = await action()
+    check()
+    return value
+  })
+  mutations = task.then(
+    () => {},
+    () => {},
+  )
+  return task
+}
+
+export const stopXboardCore = (check: CheckSession) =>
+  runProfileMutation(check, stopCore)
+
+const deleteManaged = async (
   items: IProfileItem[],
-  profileName: string,
-  subscribeUrl: string,
-  preferredUid?: string,
+  check: CheckSession,
+  keepUid?: string,
+) => {
+  let failed = false
+  for (const item of items) {
+    if (!item.uid || item.uid === keepUid || !isManagedXboardProfile(item)) {
+      continue
+    }
+    check()
+    try {
+      await deleteProfile(item.uid)
+    } catch {
+      failed = true
+    }
+  }
+  if (failed) throw new Error('部分本地账户线路清理失败，请重试')
+}
+
+export const clearManagedXboardProfiles = (
+  check: CheckSession,
+  beforeRemovingActive?: () => Promise<boolean>,
 ) =>
-  items.find((item) => item.uid === preferredUid) ??
-  items.find((item) => item.url === subscribeUrl) ??
-  items.find((item) => item.uid === XBOARD_PROFILE_UID) ??
-  items.find((item) => item.name === profileName)
+  runProfileMutation(check, async () => {
+    clearSubscriptionSyncAt()
+    const { items, current } = await getProfiles()
+    check()
+    if (
+      beforeRemovingActive &&
+      items?.some(
+        (item) => item.uid === current && isManagedXboardProfile(item),
+      ) &&
+      !(await beforeRemovingActive())
+    ) {
+      throw new Error('请先关闭系统代理和网卡代理，再清理账户线路')
+    }
+    await deleteManaged(items ?? [], check)
+  })
 
-const isGeneratedXboardProfile = (
-  item: IProfileItem,
-  profileName: string,
-  subscribeUrl: string,
-) =>
-  item.uid === XBOARD_PROFILE_UID ||
-  item.desc === XBOARD_PROFILE_DESC ||
-  item.url === subscribeUrl ||
-  (item.name === profileName &&
-    item.type === 'local' &&
-    item.option?.allow_auto_update === false)
-
-const extractProfileSubscribeToken = (url?: string) => {
-  if (!url) return ''
-
+// Profile metadata is visible to offline mode and exports. Keep the token
+// out of it, and never reuse a legacy unscoped cooldown.
+const tokenFingerprint = async (token: string) => {
   try {
-    const parsed = new URL(url)
-    const queryToken = parsed.searchParams.get('token')
-    if (queryToken) return queryToken
-
-    const lastPathSegment = parsed.pathname.split('/').filter(Boolean).at(-1)
-    return lastPathSegment ? decodeURIComponent(lastPathSegment) : ''
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(token),
+    )
+    return Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('')
   } catch {
     return ''
   }
 }
 
-export const getCachedXboardSubscriptionTokens = async () => {
-  const profiles = await getProfiles()
-  const tokens = (profiles.items ?? [])
-    .filter(
-      (item) =>
-        item.uid === XBOARD_PROFILE_UID || item.desc === XBOARD_PROFILE_DESC,
-    )
-    .map((item) => extractProfileSubscribeToken(item.url))
-    .filter(Boolean)
-
-  return [...new Set(tokens)]
-}
-
-const cleanupStaleXboardProfiles = async (
-  activeUid: string,
-  profileName: string,
-  subscribeUrl: string,
-) => {
-  const profiles = await getProfiles()
-  const staleItems = (profiles.items ?? []).filter(
-    (item) =>
-      item.uid &&
-      item.uid !== activeUid &&
-      isGeneratedXboardProfile(item, profileName, subscribeUrl),
-  )
-
-  for (const item of staleItems) {
-    try {
-      await deleteProfile(item.uid)
-    } catch (error) {
-      console.warn('[Xboard] failed to delete stale generated profile', {
-        uid: item.uid,
-        error,
-      })
-    }
-  }
+const cachedActiveProfile = async (fingerprint: string) => {
+  const { items, current } = await getProfiles()
+  if (!current) return
+  const managed = (items ?? []).filter(isManagedXboardProfile)
+  if (managed.length !== 1 || managed[0].uid !== current || managed[0].url)
+    return
+  const lastSync = readSubscriptionSyncAt(`${current}:${fingerprint}`)
+  if (lastSync === null) return
+  const age = Date.now() - lastSync
+  if (age >= 0 && age < SUBSCRIPTION_SYNC_COOLDOWN_MS) return current
 }
 
 export const ensureXboardSubscriptionProfile = async (
   client: XboardApiClient,
   subscribeToken: string,
   remoteConfig: XboardRemoteConfig,
-  subscribeInfo?: XboardRecord,
+  subscribeInfo: XboardRecord | undefined,
+  options: {
+    check: CheckSession
+    allowCached?: boolean
+    restart?: boolean
+  },
 ) => {
-  const yamlText = await client.subscribeYaml(subscribeToken)
+  const { check } = options
+  check()
+  if (!subscribeToken) throw new Error('未能获取订阅信息，请刷新账户')
+  const fingerprint = await tokenFingerprint(subscribeToken)
 
-  if (!yamlText.trim()) {
-    throw new Error('订阅接口返回空配置')
+  if (options.allowCached && fingerprint) {
+    const cached = await runProfileMutation(check, () =>
+      cachedActiveProfile(fingerprint),
+    )
+    if (cached) return cached
   }
 
-  yaml.load(yamlText)
+  check()
+  const yamlText = await client.subscribeYaml(subscribeToken)
+  check()
+  if (!yamlText.trim()) throw new Error('订阅接口返回空配置')
+  const config = yaml.load(yamlText)
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error('订阅接口返回无效配置')
+  }
 
-  const profileName = `${remoteConfig.APP_NAME} 订阅`
-  const subscribeUrl = client.webSubscribeUrl(
-    remoteConfig.subscribe_path,
-    subscribeToken,
-  )
-  const profiles = await getProfiles()
-  const items = profiles.items ?? []
-  const existing = findXboardProfile(items, profileName, subscribeUrl)
-
-  const buildPatch = (
-    uid: string,
-    baseOption?: IProfileOption,
-  ): Partial<IProfileItem> => ({
-    uid,
-    type: 'local',
-    name: profileName,
-    desc: XBOARD_PROFILE_DESC,
-    url: subscribeUrl,
-    extra: subscribeExtra(subscribeInfo),
-    option: buildProfileOption(remoteConfig, baseOption),
-  })
-
-  let uid = existing?.uid
-
-  if (existing && uid) {
-    await saveProfileFile(uid, yamlText)
-    await patchProfile(uid, buildPatch(uid, existing.option))
-  } else {
-    const createdUid = await createProfile(
-      {
-        type: 'local',
-        name: profileName,
-        desc: XBOARD_PROFILE_DESC,
-        option: buildProfileOption(remoteConfig),
-      },
-      yamlText,
-    )
-    const createdProfiles = await getProfiles()
-    const created = findXboardProfile(
-      createdProfiles.items ?? [],
-      profileName,
-      subscribeUrl,
-      createdUid,
-    )
-
-    if (!created?.uid) {
-      throw new Error('订阅配置已创建，但未找到对应 profile')
+  return runProfileMutation(check, async () => {
+    const { items, current } = await getProfiles()
+    check()
+    const managed = (items ?? []).filter(isManagedXboardProfile)
+    const existing = managed.find((item) => item.uid === current) ?? managed[0]
+    const profile = {
+      type: 'local' as const,
+      name: `${remoteConfig.APP_NAME} 订阅`,
+      desc: XBOARD_PROFILE_DESC,
+    }
+    clearSubscriptionSyncAt()
+    let target = existing
+    if (existing?.uid) {
+      const saved = await saveProfileFile(existing.uid, yamlText)
+      check()
+      if (!saved) throw new Error('订阅配置校验失败，未能保存线路')
+    } else {
+      const createdUid = await createProfile(
+        { ...profile, option: buildProfileOption(remoteConfig) },
+        yamlText,
+      )
+      check()
+      const created = await getProfiles()
+      check()
+      const item = created.items?.find(
+        (entry) => entry.uid === createdUid && isManagedXboardProfile(entry),
+      )
+      if (!item?.uid) throw new Error('无法识别新建的订阅配置')
+      target = item
     }
 
-    uid = created.uid
-    await patchProfile(uid, buildPatch(uid, created.option))
-  }
-
-  if (!uid) {
-    throw new Error('订阅配置 uid 为空')
-  }
-
-  const nextProfiles = await getProfiles()
-  const switched = await patchProfilesConfig({
-    ...nextProfiles,
-    current: uid,
+    const { uid } = target
+    await patchProfile(uid, {
+      ...profile,
+      uid,
+      url: '', // Also erase the plaintext URL of a pre-2.5.9 managed profile.
+      extra: subscribeExtra(subscribeInfo),
+      option: buildProfileOption(remoteConfig, target.option),
+    })
+    check()
+    if (!(await patchProfilesConfig({ current: uid }))) {
+      throw new Error('订阅配置校验失败，未能切换线路')
+    }
+    check()
+    if (!(await enhanceProfiles())) throw new Error('订阅配置生成失败')
+    check()
+    await deleteManaged(managed, check, uid)
+    check()
+    if (options.restart) {
+      try {
+        await restartCore()
+      } catch {
+        check()
+        await startCore()
+      }
+      check()
+    }
+    if (fingerprint)
+      writeSubscriptionSyncAt(Date.now(), `${uid}:${fingerprint}`)
+    return uid
   })
-  if (!switched) {
-    throw new Error('订阅配置校验失败，未能切换到 Xboard profile')
-  }
-
-  await cleanupStaleXboardProfiles(uid, profileName, subscribeUrl)
-
-  const enhanced = await enhanceProfiles()
-  if (!enhanced) {
-    throw new Error('订阅配置生成失败')
-  }
-
-  return uid
-}
-
-export const restartCoreForXboard = async () => {
-  try {
-    await restartCore()
-  } catch {
-    await startCore()
-  }
 }

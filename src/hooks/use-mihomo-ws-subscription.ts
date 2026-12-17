@@ -48,6 +48,17 @@ const pickActiveOwner = (entry: SharedSubscriptionEntry) => {
   return null
 }
 
+const notifyConnected = async (
+  owner: SharedSubscriptionOwner | null,
+  ws: MihomoWebSocket,
+) => {
+  try {
+    await owner?.onConnected?.(ws)
+  } catch {
+    console.warn('[Mihomo] 加载历史记录失败，继续接收实时数据')
+  }
+}
+
 const closeSharedSocket = async (entry: SharedSubscriptionEntry) => {
   const ws = entry.ws
   if (!ws) return
@@ -95,15 +106,6 @@ const createSharedSubscriptionEntry = (
       syncSharedWsRefs(entry)
       clearReconnectTimer()
 
-      const owner = pickActiveOwner(entry)
-      if (owner?.onConnected) {
-        await owner.onConnected(ws)
-        if (entry.closed) {
-          await ws.close()
-          return
-        }
-      }
-
       ws.addListener((msg: Message) => {
         if (msg.type !== 'Text') return
         const activeOwner = pickActiveOwner(entry)
@@ -111,7 +113,11 @@ const createSharedSubscriptionEntry = (
 
         activeOwner.handleMessage(msg.data)
       })
+
+      // Real-time logs must not wait for history or disappear when its IPC fails.
+      void notifyConnected(pickActiveOwner(entry), ws)
     } catch (ignoreError) {
+      if (entry.ws) await closeSharedSocket(entry).catch(() => {})
       if (!entry.closed && !entry.ws) {
         clearReconnectTimer()
         entry.reconnectTimer = setTimeout(entry.connectWs, RECONNECT_DELAY_MS)
@@ -331,7 +337,7 @@ export const useMihomoWsSubscription = <T>(
         entry.activeOwner = null
         const nextOwner = pickActiveOwner(entry)
         if (entry.ws && nextOwner?.onConnected) {
-          void nextOwner.onConnected(entry.ws)
+          void notifyConnected(nextOwner, entry.ws)
         }
       }
 

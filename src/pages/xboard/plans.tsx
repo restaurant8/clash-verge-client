@@ -35,10 +35,10 @@ import {
 } from '@/components/xboard/xboard-primitives'
 import { useXboard } from '@/providers/xboard-context'
 import { formatCurrency as formatMoney } from '@/services/xboard/format'
-import { getTradeNo } from '@/services/xboard/order'
+import { orderAmount } from '@/services/xboard/order'
 import type { XboardRecord } from '@/services/xboard/types'
 
-import { PaymentChoice, RefreshButton } from './commerce'
+import { CheckoutNotice, PaymentChoice, RefreshButton } from './commerce'
 import { useOrderCheckout } from './use-order-checkout'
 import { PERIODS, periodLabel, usePaymentChoice } from './use-payment-choice'
 import { getId } from './utils'
@@ -57,8 +57,8 @@ type CouponPreview = CouponTarget & {
 const couponPreviewKey = (planId: string | number, period: string) =>
   `${String(planId)}::${period}`
 
-const availablePeriods = (plan: any) =>
-  PERIODS.filter(([key]) => Number(plan[key] ?? 0) > 0)
+const availablePeriods = (plan: XboardRecord) =>
+  PERIODS.filter(([key]) => orderAmount(plan[key]) !== undefined)
 
 const PERIOD_ALIASES: Record<string, (typeof PERIODS)[number][0]> = {
   月: 'month_price',
@@ -138,11 +138,11 @@ const isSubscriptionActive = (subscribeInfo: XboardRecord | undefined) => {
 const describePlan = (plan: XboardRecord) => {
   const details = []
   const traffic = numberValue(plan.transfer_enable)
-  if (traffic > 0) details.push(traffic.toLocaleString('zh-CN') + ' GB 流量')
+  if (traffic > 0) details.push(`${traffic.toLocaleString('zh-CN')} GB 流量`)
   if (numberValue(plan.device_limit) > 0)
-    details.push(plan.device_limit + ' 台设备')
+    details.push(`${plan.device_limit} 台设备`)
   if (numberValue(plan.speed_limit) > 0)
-    details.push(plan.speed_limit + ' Mbps')
+    details.push(`${plan.speed_limit} Mbps`)
   return details.join(' · ')
 }
 
@@ -182,42 +182,6 @@ const getDiscountedPrice = (price: unknown, coupon?: XboardRecord) => {
 const getEstimatedBalanceDeduction = (amount: unknown, balance: unknown) =>
   Math.min(Math.max(0, numberValue(amount)), Math.max(0, numberValue(balance)))
 
-const getOrderAmount = (order: unknown, key: string) => {
-  const record = asRecord(order)
-  const data = asRecord(record.data)
-  return Math.max(0, numberValue(record[key] ?? data[key]))
-}
-
-const describeOrderSettlement = (
-  order: XboardRecord | undefined,
-  currency = 'CNY',
-) => {
-  if (!order || !Object.keys(order).length) return ''
-
-  const parts: string[] = []
-  const discountAmount = getOrderAmount(order, 'discount_amount')
-  const surplusAmount = getOrderAmount(order, 'surplus_amount')
-  const balanceAmount = getOrderAmount(order, 'balance_amount')
-  const refundAmount = getOrderAmount(order, 'refund_amount')
-  const totalAmount = getOrderAmount(order, 'total_amount')
-
-  if (discountAmount > 0) {
-    parts.push(`优惠 ${formatMoney(discountAmount, currency)}`)
-  }
-  if (surplusAmount > 0) {
-    parts.push(`套餐折抵 ${formatMoney(surplusAmount, currency)}`)
-  }
-  if (balanceAmount > 0) {
-    parts.push(`余额抵扣 ${formatMoney(balanceAmount, currency)}`)
-  }
-  if (refundAmount > 0) {
-    parts.push(`返还余额 ${formatMoney(refundAmount, currency)}`)
-  }
-  parts.push(`剩余应付 ${formatMoney(totalAmount, currency)}`)
-
-  return parts.join('，')
-}
-
 const describeCoupon = (coupon: XboardRecord, currency?: string) => {
   const type = Number(coupon.type ?? coupon.discount_type ?? 0)
   const value = numberValue(coupon.value ?? coupon.discount_value)
@@ -237,7 +201,6 @@ const PlansPage = () => {
     remote,
     resourceCache,
     loadPlans,
-    loadOrders,
   } = useXboard()
   const [periodByPlan, setPeriodByPlan] = useState<Record<string, string>>({})
   const [coupon, setCoupon] = useState('')
@@ -273,7 +236,7 @@ const PlansPage = () => {
     [remote.remoteConfig.plan_default_periods],
   )
   const selectedPeriod = useCallback(
-    (plan: any, key: string) => {
+    (plan: XboardRecord, key: string) => {
       const periods = availablePeriods(plan)
       const preferred = defaultPeriods[key]
       return (
@@ -476,30 +439,23 @@ const PlansPage = () => {
     }
   })
 
-  const checkoutFlow = useOrderCheckout(setMessage, setMessageType)
-
-  const checkout = useLockFn(async (plan: any) => {
-    if (!session) return
+  const { tracker, state: checkoutState } = useOrderCheckout()
+  const checkout = useLockFn(async (plan: XboardRecord, method: string) => {
+    if (!session || !tracker.active()) return
     const planId = getId(plan)
     const planKey = String(planId)
     const period = selectedPeriod(plan, planKey)
-    if (!period) throw new Error('该套餐没有可购买周期')
-    const planChangeOrder = isPlanChangeOrder(planId, period)
-    let couponForOrder: XboardRecord | undefined
-    const planCurrency = String(plan.currency ?? currency)
-
-    const submit = checkoutFlow.begin()
+    if (!period) return
     setBusyPlan(planKey)
     setMessageType('info')
     setMessage('')
     try {
-      if (planChangeOrder && !planChangeEnabled) {
+      if (isPlanChangeOrder(planId, period) && !planChangeEnabled) {
         throw new Error('当前仅支持续费原套餐，暂时无法更换套餐。')
       }
-
       if (coupon.trim()) {
         setMessage('正在校验优惠码')
-        const verifiedCoupon = await verifyCoupon(
+        await verifyCoupon(
           {
             planId,
             planName: String(plan.name ?? '当前套餐'),
@@ -507,73 +463,16 @@ const PlansPage = () => {
           },
           false,
         )
-        couponForOrder = verifiedCoupon?.coupon
-        setMessage(
-          planChangeOrder && surplusEnabled
-            ? '优惠码校验通过，正在计算原套餐抵扣金额'
-            : '优惠码校验通过，正在创建订单',
-        )
-      } else {
-        setMessage(
-          planChangeOrder && surplusEnabled
-            ? '正在计算原套餐抵扣金额'
-            : '正在创建订单',
-        )
+        setMessage('')
       }
-
-      const estimatedPrice = getDiscountedPrice(plan[period], couponForOrder)
-      const estimatedBalanceDeduction = getEstimatedBalanceDeduction(
-        estimatedPrice,
-        accountBalance,
+      await tracker.purchase(
+        {
+          plan_id: planId,
+          period,
+          coupon_code: coupon.trim() || undefined,
+        },
+        method,
       )
-      const estimatedPayable = Math.max(
-        0,
-        estimatedPrice - estimatedBalanceDeduction,
-      )
-      if (
-        !selectedPaymentValue &&
-        estimatedPayable > 0 &&
-        !(planChangeOrder && surplusEnabled)
-      ) {
-        throw new Error(
-          '余额不足，暂时没有可用的支付方式。请稍后刷新或联系客服。',
-        )
-      }
-
-      const order = await client.saveOrder(session.authData, {
-        plan_id: planId,
-        period,
-        coupon_code: coupon.trim() || undefined,
-      })
-      const tradeNo = getTradeNo(order)
-      if (!tradeNo) throw new Error('订单创建失败，请稍后重试')
-      void loadOrders(true).catch(() => {})
-      const orderDetail = asRecord(
-        await client.orderDetail(session.authData, tradeNo).catch(() => ({})),
-      )
-      const settlement = describeOrderSettlement(orderDetail, planCurrency)
-      const remainingAmount =
-        Object.keys(orderDetail).length > 0
-          ? getOrderAmount(orderDetail, 'total_amount')
-          : undefined
-      const needsPayment = remainingAmount === undefined || remainingAmount > 0
-
-      if (needsPayment && !selectedPaymentValue) {
-        setMessageType('error')
-        setMessage(
-          `订单已创建：${tradeNo}${
-            settlement ? `，${settlement}` : ''
-          }，但当前没有可用支付方式，请在订单页稍后继续处理。`,
-        )
-        await loadOrders(true)
-        return
-      }
-
-      setMessage(
-        `订单已创建：${tradeNo}${settlement ? `，${settlement}` : ''}，正在确认支付`,
-      )
-
-      await submit(tradeNo, selectedPaymentValue)
     } catch (error) {
       setMessageType('error')
       setMessage(
@@ -671,7 +570,9 @@ const PlansPage = () => {
   )
   const estimated = Math.max(0, discounted - balanceDeduction)
   const money = (value: number) => formatMoney(value, selected?.currency)
-  const busy = busyPlan !== null || checkingCoupon || refreshingPlans
+  const busy =
+    busyPlan !== null || checkingCoupon || refreshingPlans || checkoutState.busy
+  const checkFirst = checkoutState.retry !== null
 
   return (
     <XboardPage
@@ -687,6 +588,7 @@ const PlansPage = () => {
       }
     >
       <Stack spacing={2}>
+        <CheckoutNotice link />
         {message && <Alert severity={messageType}>{message}</Alert>}
         {!selected && !resourceCache.plans && !message ? (
           <CircularProgress
@@ -1028,18 +930,35 @@ const PlansPage = () => {
                         )
                       }
                       disabled={busy}
-                      onClick={() => void checkout(selected.plan)}
+                      onClick={() =>
+                        checkFirst
+                          ? void tracker.retry()
+                          : void checkout(
+                              selected.plan,
+                              estimated > 0 ? selectedPaymentValue : '',
+                            )
+                      }
                     >
-                      {busyPlan === selected.key ? '正在处理…' : '下单并支付'}
+                      {busyPlan === selected.key
+                        ? '正在处理…'
+                        : checkFirst
+                          ? checkoutState.retry === 'sync'
+                            ? '重试同步'
+                            : '先查询订单状态'
+                          : estimated > 0 && selectedPaymentValue
+                            ? '下单并支付'
+                            : '提交订单'}
                     </XboardActionButton>
                     <Typography
                       variant="caption"
                       color="text.secondary"
                       sx={{ textAlign: 'center' }}
                     >
-                      {selected.changing && surplusEnabled
-                        ? '原套餐的剩余价值将在下单时抵扣，最终金额以订单为准。'
-                        : '最终金额以订单为准。'}
+                      {!selectedPaymentValue && estimated > 0
+                        ? '下单后由服务器核算金额。如仍需付款，请到订单页继续。'
+                        : selected.changing && surplusEnabled
+                          ? '原套餐的剩余价值将在下单时抵扣，最终金额以订单为准。'
+                          : '最终金额以订单为准。'}
                     </Typography>
                   </>
                 )}

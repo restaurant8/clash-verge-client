@@ -3,6 +3,7 @@ import { isTauriRuntime } from '@/utils/tauri'
 import {
   XBOARD_API_CDN_TIMEOUT_MS,
   XBOARD_API_ORIGIN_TIMEOUT_MS,
+  apiOrigins,
   clearApiCdnFailure,
   isApiCdnCoolingDown,
   markApiCdnFailure,
@@ -92,21 +93,29 @@ const isAuthExpiredMessage = (message: string) =>
     message,
   )
 
-const emitAuthExpired = (error: XboardAuthExpiredError) => {
+const emitAuthExpired = (
+  error: XboardAuthExpiredError,
+  sessionEpoch?: number,
+) => {
   if (typeof window === 'undefined') return
   window.dispatchEvent(
     new CustomEvent(XBOARD_AUTH_EXPIRED_EVENT, {
       detail: {
         message: error.message,
         status: error.status,
+        sessionEpoch,
       },
     }),
   )
 }
 
-const throwAuthExpired = (message: string, status?: number): never => {
+const throwAuthExpired = (
+  message: string,
+  sessionEpoch?: number,
+  status?: number,
+): never => {
   const error = new XboardAuthExpiredError(message, status)
-  emitAuthExpired(error)
+  emitAuthExpired(error, sessionEpoch)
   throw error
 }
 
@@ -149,6 +158,7 @@ export class XboardApiClient {
   private readonly originBaseUrls: string[]
   private readonly apiBaseUrls: string[]
   private readonly cdnApiBaseUrls: Set<string>
+  readonly sessionEpoch?: number
   readonly userAgent: string
 
   constructor(
@@ -156,16 +166,14 @@ export class XboardApiClient {
     userAgent: string,
     originBaseUrls: string[] = [],
     apiBaseUrls: string[] = [],
+    sessionEpoch?: number,
   ) {
-    const normalizedOriginBaseUrls = [baseUrl, ...originBaseUrls]
-      .map((value) => value.replace(/\/+$/, ''))
-      .filter(Boolean)
-    this.originBaseUrls = [...new Set(normalizedOriginBaseUrls)]
-    this.webBaseUrl = this.originBaseUrls[0] || baseUrl.replace(/\/+$/, '')
-
-    const normalizedApiBaseUrls = apiBaseUrls
-      .map((value) => value.replace(/\/+$/, ''))
-      .filter(Boolean)
+    this.sessionEpoch = sessionEpoch
+    this.originBaseUrls = apiOrigins(baseUrl, originBaseUrls)
+    if (!this.originBaseUrls.length)
+      throw new Error('没有有效的 HTTPS 服务地址')
+    this.webBaseUrl = this.originBaseUrls[0]
+    const normalizedApiBaseUrls = apiOrigins(apiBaseUrls)
     this.cdnApiBaseUrls = new Set(
       normalizedApiBaseUrls.filter(
         (apiBaseUrl) => !this.originBaseUrls.includes(apiBaseUrl),
@@ -208,7 +216,14 @@ export class XboardApiClient {
       (baseUrl) => !this.cdnApiBaseUrls.has(baseUrl),
     )
 
-    return [cdnTier, originTier].filter((tier) => tier.length > 0)
+    const preferred = this.activeApiBaseUrl
+    return [cdnTier, originTier]
+      .filter((tier) => tier.length > 0)
+      .map((tier) =>
+        tier.includes(preferred)
+          ? [preferred, ...tier.filter((url) => url !== preferred)]
+          : tier,
+      )
   }
 
   private shouldFailoverStatus(status: number) {
@@ -233,7 +248,7 @@ export class XboardApiClient {
 
   private async request<T>(path: string, options: RequestOptions = {}) {
     const method = options.method ?? 'GET'
-    const canFailover = options.failover ?? method === 'GET'
+    const canFailover = method === 'GET' && options.failover !== false
     const headers: Record<string, string> = {
       Accept: options.rawText
         ? 'text/yaml, text/plain, */*'
@@ -248,7 +263,8 @@ export class XboardApiClient {
       headers['Content-Type'] = 'application/json'
     }
     if (options.authData) {
-      headers.Authorization = `Bearer ${options.authData}`
+      headers.Authorization =
+        'Bearer ' + options.authData.replace(/^(?:Bearer\s+)+/i, '')
     }
 
     type AttemptResult = {
@@ -272,6 +288,7 @@ export class XboardApiClient {
             ? XBOARD_API_CDN_TIMEOUT_MS
             : XBOARD_API_ORIGIN_TIMEOUT_MS,
           signal,
+          maxBytes: options.rawText ? 32 * 1024 * 1024 : 8 * 1024 * 1024,
           headers,
           body: options.body == null ? undefined : JSON.stringify(options.body),
         })
@@ -279,6 +296,11 @@ export class XboardApiClient {
 
         if (
           !response.ok &&
+          !(
+            options.authData &&
+            response.status === 403 &&
+            isAuthExpiredMessage(messageFromPayload(parseJsonMaybe(text), text))
+          ) &&
           (isCdnApiRequest
             ? this.shouldFailoverCdnStatus(response.status)
             : this.shouldFailoverStatus(response.status))
@@ -336,7 +358,10 @@ export class XboardApiClient {
         }
       }
     } else {
-      const baseUrl = tiers[0]?.[0] || this.webBaseUrl
+      // A write has one destination. Never replay a timed-out transaction.
+      const baseUrl = tiers.some((tier) => tier.includes(this.activeApiBaseUrl))
+        ? this.activeApiBaseUrl
+        : tiers[0]?.[0] || this.webBaseUrl
       try {
         attemptResult = await attempt(baseUrl)
       } catch (error) {
@@ -361,15 +386,17 @@ export class XboardApiClient {
 
       if (
         options.authData &&
-        (response.status === 401 || response.status === 403)
+        (response.status === 401 ||
+          (response.status === 403 && isAuthExpiredMessage(error.message)))
       ) {
-        throwAuthExpired(error.message, response.status)
+        throwAuthExpired(error.message, this.sessionEpoch, response.status)
       }
 
       throw error
     }
 
-    if (this.isApiPath(path)) this.activeApiBaseUrl = baseUrl
+    if (this.isApiPath(path) && !options.rawText)
+      this.activeApiBaseUrl = baseUrl
 
     if (options.rawText) {
       return text as T
@@ -383,16 +410,19 @@ export class XboardApiClient {
       typeof payload === 'object' &&
       payload.status === 'fail'
     ) {
-      const message = messageFromPayload(payload, '登录状态已失效，请重新登录')
-      if (
-        path.includes('/api/v1/user/checkLogin') ||
-        isAuthExpiredMessage(message)
-      ) {
-        throwAuthExpired(message)
+      const message = messageFromPayload(payload, '请求失败')
+      if (isAuthExpiredMessage(message)) {
+        throwAuthExpired(message, this.sessionEpoch)
       }
     }
 
     const result = unwrapResult(payload)
+    if (
+      path === '/api/v1/user/checkLogin' &&
+      (result.data === false || result.data?.is_login === false)
+    ) {
+      throwAuthExpired('登录状态已失效，请重新登录', this.sessionEpoch)
+    }
     return (options.includeMessage ? result : result.data) as T
   }
 
@@ -430,7 +460,7 @@ export class XboardApiClient {
     return this.request<XboardAuthPayload>('/api/v1/passport/auth/login', {
       method: 'POST',
       body: { email, password },
-      failover: true,
+      failover: false,
     })
   }
 
@@ -666,6 +696,9 @@ export class XboardApiClient {
   }
 
   resetSecurity(authData: string) {
-    return this.request<any>('/api/v1/user/resetSecurity', { authData })
+    return this.request<any>('/api/v1/user/resetSecurity', {
+      authData,
+      failover: false,
+    })
   }
 }

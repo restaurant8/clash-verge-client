@@ -11,10 +11,9 @@ pub enum LoginOperation {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn access(operation: LoginOperation) -> CmdResult<Option<String>> {
+fn access(key: &'static str, operation: LoginOperation) -> CmdResult<Option<String>> {
     use keyring::{Entry, Error};
-    let entry =
-        Entry::new("com.muacloud.client", "remembered-login").map_err(|_| "System credential store is unavailable")?;
+    let entry = Entry::new("com.muacloud.client", key).map_err(|_| "System credential store is unavailable")?;
     match operation {
         LoginOperation::Read => match entry.get_password() {
             Ok(credentials) => Ok(Some(credentials)),
@@ -33,7 +32,7 @@ fn access(operation: LoginOperation) -> CmdResult<Option<String>> {
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn access(_: LoginOperation) -> CmdResult<Option<String>> {
+fn access(_: &'static str, _: LoginOperation) -> CmdResult<Option<String>> {
     Err("Unsupported credential store".into())
 }
 
@@ -42,7 +41,18 @@ pub async fn remembered_login(window: tauri::WebviewWindow, operation: LoginOper
     if window.label() != "main" {
         return Err("Access denied".into());
     }
-    tauri::async_runtime::spawn_blocking(move || access(operation))
+    tauri::async_runtime::spawn_blocking(move || access("remembered-login", operation))
+        .await
+        .map_err(|_| "Credential store task failed")?
+}
+
+/// Store session data separately so clearing the session never removes a saved password.
+#[tauri::command]
+pub async fn desktop_session(window: tauri::WebviewWindow, operation: LoginOperation) -> CmdResult<Option<String>> {
+    if window.label() != "main" {
+        return Err("Access denied".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || access("desktop-session", operation))
         .await
         .map_err(|_| "Credential store task failed")?
 }

@@ -105,7 +105,7 @@ async fn perform_profile_update(
     is_mannual_trigger: bool,
 ) -> Result<bool> {
     logging!(info, Type::Config, "[订阅更新] 开始下载新的订阅内容");
-    let mut merged_opt = PrfOption::merge(opt, option);
+    let merged_opt = PrfOption::merge(opt, option);
     let is_current = {
         let profiles = Config::profiles().await;
         profiles.latest_arc().is_current_profile_index(uid)
@@ -117,73 +117,48 @@ async fn perform_profile_update(
         .cloned()
         .unwrap_or_else(|| String::from("UnKnown Profile"));
 
-    let mut last_err;
-
-    match PrfItem::from_url(url, None, None, merged_opt.as_ref()).await {
-        Ok(mut item) => {
-            logging!(info, Type::Config, "[订阅更新] 更新订阅配置成功");
-            profiles_draft_update_item_safe(uid, &mut item).await?;
-            return Ok(is_current);
-        }
+    let download = download_with_fallback(merged_opt, |options| async move {
+        PrfItem::from_url(url, None, None, options.as_ref()).await
+    })
+    .await;
+    let (mut item, used_fallback) = match download {
+        Ok(item) => item,
         Err(err) => {
-            logging!(
-                warn,
-                Type::Config,
-                "Warning: [订阅更新] 正常更新失败: {}，尝试使用Clash代理更新",
-                mask_err(&err.to_string())
-            );
-            last_err = err;
+            if is_mannual_trigger {
+                handle::Handle::notice_message("update_failed_even_with_clash", format!("{profile_name} - {err}"));
+            }
+            return Err(err);
         }
-    }
-
-    merged_opt.get_or_insert_with(PrfOption::default).self_proxy = Some(true);
-    merged_opt.get_or_insert_with(PrfOption::default).with_proxy = Some(false);
-
-    match PrfItem::from_url(url, None, None, merged_opt.as_ref()).await {
-        Ok(mut item) => {
-            logging!(info, Type::Config, "[订阅更新] 使用 Clash代理 更新订阅配置成功");
-            profiles_draft_update_item_safe(uid, &mut item).await?;
-            handle::Handle::notice_message("update_with_clash_proxy", profile_name);
-            drop(last_err);
-            return Ok(is_current);
-        }
-        Err(err) => {
-            logging!(
-                warn,
-                Type::Config,
-                "Warning: [订阅更新] Clash代理更新失败: {}，尝试使用系统代理更新",
-                mask_err(&err.to_string())
-            );
-            last_err = err;
-        }
-    }
-
-    merged_opt.get_or_insert_with(PrfOption::default).self_proxy = Some(false);
-    merged_opt.get_or_insert_with(PrfOption::default).with_proxy = Some(true);
-
-    match PrfItem::from_url(url, None, None, merged_opt.as_ref()).await {
-        Ok(mut item) => {
-            logging!(info, Type::Config, "[订阅更新] 使用 系统代理 更新订阅配置成功");
-            profiles_draft_update_item_safe(uid, &mut item).await?;
-            handle::Handle::notice_message("update_with_clash_proxy", profile_name);
-            drop(last_err);
-            return Ok(is_current);
-        }
-        Err(err) => {
-            logging!(
-                warn,
-                Type::Config,
-                "Warning: [订阅更新] 系统代理更新失败: {}，所有重试均已失败",
-                mask_err(&err.to_string())
-            );
-            last_err = err;
-        }
-    }
-
-    if is_mannual_trigger {
-        handle::Handle::notice_message("update_failed_even_with_clash", format!("{profile_name} - {last_err}"));
+    };
+    profiles_draft_update_item_safe(uid, &mut item).await?;
+    if used_fallback {
+        handle::Handle::notice_message("update_with_clash_proxy", profile_name);
     }
     Ok(is_current)
+}
+
+async fn download_with_fallback<F: Future<Output = Result<PrfItem>>>(
+    mut options: Option<PrfOption>,
+    mut fetch: impl FnMut(Option<PrfOption>) -> F,
+) -> Result<(PrfItem, bool)> {
+    // Preserve the subscription preference first, then try the local core,
+    // then the system proxy. Only downloaded content may trigger a reload.
+    let mut reason = std::string::String::new();
+    for route in [None, Some(true), Some(false)] {
+        if let Some(local) = route {
+            let option = options.get_or_insert_default();
+            option.self_proxy = Some(local);
+            option.with_proxy = Some(!local);
+        }
+        match fetch(options.clone()).await {
+            Ok(item) => return Ok((item, route.is_some())),
+            Err(err) => {
+                reason = mask_err(&err.to_string());
+                logging!(warn, Type::Config, "[订阅更新] 下载失败: {reason}");
+            }
+        }
+    }
+    bail!("订阅下载失败: {reason}")
 }
 
 pub async fn update_profile(
@@ -216,12 +191,13 @@ pub async fn update_profile(
             Ok(outcome) => {
                 let message = outcome.to_string();
                 logging!(error, Type::Config, "[订阅更新] 更新失败: {}", message);
-                handle::Handle::notice_message("update_failed", message);
+                handle::Handle::notice_message("update_failed", message.as_str());
+                bail!("订阅配置应用失败: {message}");
             }
             Err(err) => {
                 logging!(error, Type::Config, "[订阅更新] 更新失败: {}", err);
                 handle::Handle::notice_message("update_failed", format!("{err}"));
-                logging!(error, Type::Config, "{err}");
+                return Err(err);
             }
         }
     }
@@ -232,4 +208,43 @@ pub async fn update_profile(
 /// 增强配置
 pub async fn enhance_profiles() -> Result<ValidationOutcome> {
     CoreManager::global().update_config_forced().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offline_profile_returns_failure_after_all_routes() {
+        let mut attempts = Vec::new();
+        let result = download_with_fallback(None, |options| {
+            attempts.push(options.map(|o| (o.self_proxy, o.with_proxy)));
+            async { bail!("offline") }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            attempts,
+            vec![None, Some((Some(true), Some(false))), Some((Some(false), Some(true)))]
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_fallback_stops_further_requests() -> Result<()> {
+        let mut attempts = 0;
+        let (_, fallback) = download_with_fallback(None, |_| {
+            attempts += 1;
+            let first = attempts == 1;
+            async move {
+                if first {
+                    bail!("offline");
+                }
+                Ok(PrfItem::default())
+            }
+        })
+        .await?;
+        assert!(fallback);
+        assert_eq!(attempts, 2);
+        Ok(())
+    }
 }

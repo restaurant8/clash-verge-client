@@ -61,6 +61,7 @@ standalone = [
     "response",
     "dep:platform_lib",
     "dep:nix",
+    "dep:sysinfo",
     "compact_str",
 ]
 client = [
@@ -84,6 +85,7 @@ default = []
 
 
 [dependencies]
+sysinfo = { version = "0.39.2", default-features = false, features = ["system"], optional = true }
 kode-bridge = { version = "0.4", features = ["server"], optional = true }
 once_cell = { version = "1.21", features = ["parking_lot"], optional = true }
 anyhow = { version = "1.0", optional = true }

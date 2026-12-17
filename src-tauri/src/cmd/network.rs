@@ -1,6 +1,7 @@
 use super::CmdResult;
 use crate::cmd::StringifyErr as _;
-use crate::core::sysopt::Sysopt;
+use crate::config::{Config, IVerge};
+use crate::core::sysopt::{Sysopt, pac_url};
 use clash_verge_logging::{Type, logging};
 use gethostname::gethostname;
 use network_interface::NetworkInterface;
@@ -49,6 +50,10 @@ pub async fn get_auto_proxy() -> CmdResult<Mapping> {
     let mut map = Mapping::new();
     map.insert("enable".into(), (*enable).into());
     map.insert("url".into(), url.as_str().into());
+    let verge = Config::verge().await.latest_arc();
+    let expected = pac_url(verge.proxy_host.as_deref().unwrap_or("127.0.0.1"));
+    map.insert("owned".into(), (*enable && *url == expected).into());
+    map.insert("pacPort".into(), IVerge::get_singleton_port().into());
 
     logging!(
         debug,

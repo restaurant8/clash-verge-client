@@ -11,38 +11,17 @@ use serde_yaml_ng::Mapping;
 use std::borrow::Cow;
 use tokio::sync::Mutex;
 
-/// Patch Clash configuration
-pub async fn patch_clash(patch: &Mapping) -> Result<()> {
-    Config::clash().await.edit_draft(|d| d.patch_config(patch));
+// Mode changes and full config updates write the same Clash draft.
+pub(super) static CLASH_PATCH_LOCK: Mutex<()> = Mutex::const_new(());
 
-    let res = {
-        // 激活订阅
-        if patch.get("secret").is_some() || patch.get("external-controller").is_some() {
-            Config::generate().await?;
-            CoreManager::global().restart_core().await?;
-        } else {
-            if patch.get("mode").is_some() {
-                tray::Tray::global().update_menu_and_icon().await;
-            }
-            Config::runtime().await.edit_draft(|d| d.patch_config(patch));
-            CoreManager::global().update_config_checked().await?;
-        }
-        handle::Handle::refresh_clash();
-        <Result<()>>::Ok(())
-    };
-    match res {
-        Ok(()) => {
-            Config::clash().await.apply();
-            // 分离数据获取和异步调用
-            let clash_data = Config::clash().await.data_arc();
-            clash_data.save_config().await?;
-            Ok(())
-        }
-        Err(err) => {
-            Config::clash().await.discard();
-            Err(err)
-        }
+pub async fn patch_clash(patch: &Mapping) -> Result<()> {
+    let _lock = CLASH_PATCH_LOCK.lock().await;
+    CoreManager::global().apply_clash_patch(patch).await?;
+    if patch.contains_key("mode") {
+        tray::Tray::global().update_menu_and_icon().await;
     }
+    handle::Handle::refresh_clash();
+    Ok(())
 }
 
 // Define update flags as bitflags for better performance
@@ -157,6 +136,9 @@ fn determine_update_flags(patch: &IVerge) -> UpdateFlags {
         update_flags.insert(UpdateFlags::SYS_PROXY | UpdateFlags::GROUP_SYS_TRAY);
     }
     if proxy_bypass.is_some()
+        || patch.proxy_host.is_some()
+        || patch.use_default_bypass.is_some()
+        || mixed_port.is_some()
         || pac_content.is_some()
         || pac.is_some()
         || enable_proxy_guard.is_some()
@@ -205,6 +187,14 @@ fn determine_update_flags(patch: &IVerge) -> UpdateFlags {
 fn exclusive_proxy_patch<'a>(patch: &'a IVerge, current: &IVerge) -> Cow<'a, IVerge> {
     let mut effective = Cow::Borrowed(patch);
     match (patch.enable_system_proxy, patch.enable_tun_mode) {
+        // Logout sends both flags. Do not reload an already inactive TUN or
+        // depend on probing the OS proxy while TUN owns the default route.
+        (Some(false), Some(false)) if current.enable_tun_mode != Some(true) => {
+            effective.to_mut().enable_tun_mode = None;
+        }
+        (Some(false), Some(false)) if current.enable_system_proxy != Some(true) => {
+            effective.to_mut().enable_system_proxy = None;
+        }
         (Some(true), Some(true)) => {
             effective.to_mut().normalize_proxy_modes();
         }
@@ -220,6 +210,14 @@ fn exclusive_proxy_patch<'a>(patch: &'a IVerge, current: &IVerge) -> Cow<'a, IVe
 }
 
 async fn apply_system_proxy() -> Result<()> {
+    if Config::verge().await.latest_arc().enable_system_proxy == Some(true)
+        && matches!(
+            *CoreManager::global().get_running_mode(),
+            crate::core::manager::RunningMode::NotRunning
+        )
+    {
+        CoreManager::global().start_core().await?;
+    }
     sysopt::Sysopt::global().update_sysproxy().await?;
     sysopt::Sysopt::global().refresh_guard().await;
     Ok(())
@@ -229,10 +227,7 @@ async fn apply_system_proxy() -> Result<()> {
 async fn process_terminated_flags(mut update_flags: UpdateFlags, patch: &IVerge) -> Result<()> {
     // Release the old mode first. The reverse direction already disables
     // TUN in CLASH_CONFIG before applying SYS_PROXY below.
-    if update_flags.contains(UpdateFlags::SYS_PROXY)
-        && patch.enable_system_proxy == Some(false)
-        && patch.enable_tun_mode == Some(true)
-    {
+    if update_flags.contains(UpdateFlags::SYS_PROXY) && patch.enable_system_proxy == Some(false) {
         apply_system_proxy().await?;
         update_flags.remove(UpdateFlags::SYS_PROXY);
     }
@@ -315,13 +310,23 @@ async fn restore_proxy_mode(previous: &IVerge) {
     handle::Handle::refresh_verge();
 }
 
+pub(crate) static VERGE_PATCH_LOCK: Mutex<()> = Mutex::const_new(());
+
 pub async fn patch_verge(patch: &IVerge, not_save_file: bool) -> Result<()> {
     // All patches share one draft. Serialize the read, mode change and commit
     // so a simultaneous tray or frontend patch cannot apply a partial switch.
-    static PATCH_LOCK: Mutex<()> = Mutex::const_new(());
-    let _guard = PATCH_LOCK.lock().await;
+    let _guard = VERGE_PATCH_LOCK.lock().await;
+    anyhow::ensure!(!handle::Handle::global().is_exiting(), "应用正在退出");
     let verge = Config::verge().await;
     let previous = verge.data_arc();
+    // A sign-out when both modes are already off must also work offline.
+    // Keep explicit disconnects, pending cleanup and full restores strict.
+    let idle_logout = !not_save_file
+        && patch.enable_system_proxy == Some(false)
+        && patch.enable_tun_mode == Some(false)
+        && previous.enable_system_proxy != Some(true)
+        && previous.enable_tun_mode != Some(true)
+        && !sysopt::Sysopt::global().has_pending_proxy();
     let patch = exclusive_proxy_patch(patch, &previous);
     let switching = matches!(
         (patch.enable_system_proxy, patch.enable_tun_mode),
@@ -329,7 +334,10 @@ pub async fn patch_verge(patch: &IVerge, not_save_file: bool) -> Result<()> {
     );
     verge.edit_draft(|d| d.patch_config(&patch));
 
-    let update_flags = determine_update_flags(&patch);
+    let mut update_flags = determine_update_flags(&patch);
+    if idle_logout {
+        update_flags.remove(UpdateFlags::SYS_PROXY);
+    }
     logging!(debug, Type::Setup, "Determined update flags: {:?}", update_flags);
     let mut result = process_terminated_flags(update_flags, &patch).await;
     if switching && !not_save_file && result.is_ok() {
@@ -396,11 +404,36 @@ mod tests {
     }
 
     #[test]
-    fn disabling_both_proxies_updates_core_system_and_tray() {
-        assert_eq!(
-            proxy_flags(Some(false), Some(false)),
-            UpdateFlags::CLASH_CONFIG | UpdateFlags::SYS_PROXY | UpdateFlags::GROUP_SYS_TRAY
-        );
+    fn changing_the_proxy_address_or_default_bypass_updates_os_settings() {
+        for patch in [
+            IVerge {
+                proxy_host: Some("localhost".into()),
+                ..IVerge::default()
+            },
+            IVerge {
+                use_default_bypass: Some(true),
+                ..IVerge::default()
+            },
+        ] {
+            assert!(determine_update_flags(&patch).contains(UpdateFlags::SYS_PROXY));
+        }
+    }
+    #[test]
+    fn logout_only_reloads_an_active_tun() {
+        let patch = proxy_patch(Some(false), Some(false));
+        for (system, tun, expected) in [
+            (true, false, UpdateFlags::SYS_PROXY),
+            (false, false, UpdateFlags::SYS_PROXY),
+            (false, true, UpdateFlags::CLASH_CONFIG),
+            (true, true, UpdateFlags::SYS_PROXY | UpdateFlags::CLASH_CONFIG),
+        ] {
+            let current = proxy_patch(Some(system), Some(tun));
+            let effective = exclusive_proxy_patch(&patch, &current);
+            assert_eq!(
+                determine_update_flags(&effective),
+                expected | UpdateFlags::GROUP_SYS_TRAY
+            );
+        }
     }
 
     #[test]

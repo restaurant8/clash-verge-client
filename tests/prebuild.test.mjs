@@ -280,6 +280,12 @@ if (process.argv[2] === '--fixture') {
     }
     assert.equal(gate.shell, 'bash')
     assert.match(gate.run, /set -euo pipefail/)
+    // On a clean runner generate_context! needs the actual frontend assets
+    // before cargo compiles the tests, even with debug symbols disabled.
+    assert.match(
+      gate.run,
+      /pnpm run web:build\s+test -s dist\/index\.html\s+cargo test --workspace/,
+    )
     for (const task of ['test', 'clippy']) {
       const commands = gate.run
         .split('\n')

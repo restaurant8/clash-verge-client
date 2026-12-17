@@ -177,6 +177,9 @@ jobs:
           CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
           set -euo pipefail
+          # Standalone cargo test does not run Tauri's beforeBuildCommand.
+          pnpm run web:build
+          test -s dist/index.html
           cargo test --workspace --locked --target "$RUST_TARGET"
           cargo test --locked -p clash_verge_service_ipc --features standalone --lib --target "$RUST_TARGET"
           cargo clippy --workspace --locked --all-targets --target "$RUST_TARGET"

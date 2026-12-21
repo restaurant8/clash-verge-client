@@ -4,7 +4,6 @@ use clash_verge_logging::{Type, logging};
 use nanoid::nanoid;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_yaml_ng::{Mapping, Value};
-#[cfg(target_os = "windows")]
 use std::path::Path;
 use std::{path::PathBuf, str::FromStr};
 
@@ -30,7 +29,7 @@ pub async fn read_mapping(path: &PathBuf) -> Result<Mapping> {
         .with_context(|| format!("failed to read the file \"{}\"", path.display()))?;
 
     // YAML语法检查
-    match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&yaml_str) {
+    match parse_short_id_text(&yaml_str, path) {
         Ok(mut val) => {
             val.apply_merge()
                 .with_context(|| format!("failed to apply merge \"{}\"", path.display()))?;
@@ -48,6 +47,94 @@ pub async fn read_mapping(path: &PathBuf) -> Result<Mapping> {
 
             bail!("YAML syntax error: {}", err)
         }
+    }
+}
+
+/// A float like `1234e123` loses its hex text, so retry with short-ids quoted and keep that only if nothing else changed.
+fn parse_short_id_text(yaml: &str, path: &Path) -> serde_yaml_ng::Result<Value> {
+    let value = serde_yaml_ng::from_str::<Value>(yaml)?;
+    if !yaml.contains("short-id:") || !has_numeric_short_id(&value) {
+        return Ok(value);
+    }
+    match serde_yaml_ng::from_str::<Value>(&quote_short_ids(yaml)) {
+        Ok(quoted) if same_except_short_id(&value, &quoted) => Ok(quoted),
+        _ => {
+            logging!(warn, Type::Config, "kept numeric short-id in {}", path.display());
+            Ok(value)
+        }
+    }
+}
+
+fn quote_short_ids(yaml: &str) -> String {
+    let mut quoted = String::with_capacity(yaml.len());
+    let mut rest = yaml;
+    while let Some((head, tail)) = rest.split_once("short-id:") {
+        let (gap, value) = tail.split_at(tail.len() - tail.trim_start_matches([' ', '\t']).len());
+        let (id, after) = value.split_at(value.bytes().take_while(u8::is_ascii_hexdigit).count());
+        quoted.push_str(head);
+        quoted.push_str("short-id:");
+        quoted.push_str(gap);
+        if !id.is_empty() && (after.is_empty() || after.starts_with([' ', '\t', '\r', '\n', ',', '}'])) {
+            quoted.push('"');
+            quoted.push_str(id);
+            quoted.push('"');
+        } else {
+            quoted.push_str(id);
+        }
+        rest = after;
+    }
+    quoted.push_str(rest);
+    quoted
+}
+
+fn has_numeric_short_id(value: &Value) -> bool {
+    match value {
+        Value::Mapping(map) => map
+            .iter()
+            .any(|(key, value)| (is_short_id(key) && matches!(value, Value::Number(_))) || has_numeric_short_id(value)),
+        Value::Sequence(seq) => seq.iter().any(has_numeric_short_id),
+        _ => false,
+    }
+}
+
+fn same_except_short_id(old: &Value, new: &Value) -> bool {
+    match (old, new) {
+        (Value::Mapping(old), Value::Mapping(new)) => {
+            old.len() == new.len()
+                && old.iter().zip(new).all(|((key, old), (new_key, new))| {
+                    key == new_key
+                        && (same_except_short_id(old, new)
+                            || (is_short_id(key) && matches!((old, new), (Value::Number(_), Value::String(_)))))
+                })
+        }
+        (Value::Sequence(old), Value::Sequence(new)) => {
+            old.len() == new.len() && old.iter().zip(new).all(|(old, new)| same_except_short_id(old, new))
+        }
+        _ => old == new,
+    }
+}
+
+fn is_short_id(key: &Value) -> bool {
+    key.as_str() == Some("short-id")
+}
+
+#[cfg(test)]
+mod short_id_tests {
+    use super::*;
+    #[test]
+    fn short_id_keeps_exponent_text_and_other_fields() {
+        let yaml = "proxies: [{reality-opts: {short-id: 1234e123}, port: 443}, {reality-opts: {short-id: '0001'}}]";
+        let parsed = parse_short_id_text(yaml, Path::new("example.yaml")).unwrap();
+        assert_eq!(parsed["proxies"][0]["reality-opts"]["short-id"], "1234e123");
+        assert_eq!(parsed["proxies"][0]["port"], 443);
+        assert_eq!(parsed["proxies"][1]["reality-opts"]["short-id"], "0001");
+    }
+
+    #[test]
+    fn short_id_does_not_rewrite_text_in_descriptions() {
+        let yaml = "description: 'text short-id: 1234 in a message'\nshort-id: 1234";
+        let parsed = parse_short_id_text(yaml, Path::new("example.yaml")).unwrap();
+        assert_eq!(parsed["description"], "text short-id: 1234 in a message");
     }
 }
 

@@ -1,5 +1,4 @@
 use crate::config::{IProfilePreview, IVerge};
-use crate::core::service;
 use crate::core::tray::menu_def::TrayAction;
 use crate::module::lightweight;
 use crate::process::AsyncHandler;
@@ -15,7 +14,6 @@ use crate::{
 use clash_verge_limiter::{Limiter, SystemClock, SystemLimiter};
 use clash_verge_logging::logging_error;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri_plugin_clash_verge_sysinfo::is_current_app_handle_admin;
 use tauri_plugin_mihomo::models::Proxies;
 use tokio::fs;
 
@@ -41,6 +39,31 @@ use menu_def::{MenuIds, MenuTexts};
 type ProxyMenuItem = (Option<Submenu<Wry>>, Vec<Box<dyn IsMenuItem<Wry>>>);
 
 const TRAY_CLICK_DEBOUNCE_MS: u64 = 300;
+const SELECT_NODE: &str = "muacloud_pick_node";
+static SUMMARY: parking_lot::Mutex<Option<std::string::String>> = parking_lot::Mutex::new(None);
+
+pub(crate) fn set_summary(node: &str, remaining: &str) -> bool {
+    let clean = |value: &str| {
+        value
+            .chars()
+            .filter(|c| !c.is_control() && *c != '&')
+            .take(38)
+            .collect::<std::string::String>()
+    };
+    let next = match (node.is_empty(), remaining.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(clean(node)),
+        (true, false) => Some(clean(remaining)),
+        _ => Some(format!("{} · {}", clean(node), clean(remaining))),
+    };
+    let mut summary = SUMMARY.lock();
+    if *summary == next {
+        return false;
+    }
+    *summary = next;
+    true
+}
+
 pub const TRAY_ID: &str = "muacloud-tray";
 
 #[derive(Clone)]
@@ -179,8 +202,6 @@ impl Tray {
         let verge = Config::verge().await.latest_arc();
         let system_proxy = verge.enable_system_proxy.as_ref().unwrap_or(&false);
         let tun_mode = verge.enable_tun_mode.as_ref().unwrap_or(&false);
-        let tun_mode_available =
-            is_current_app_handle_admin(app_handle) || service::is_service_available().await.is_ok();
         let mode = {
             Config::clash()
                 .await
@@ -194,14 +215,7 @@ impl Tray {
         logging_error!(
             Type::Tray,
             tray.set_menu(Some(
-                create_tray_menu(
-                    app_handle,
-                    Some(mode.as_str()),
-                    *system_proxy,
-                    *tun_mode,
-                    tun_mode_available,
-                )
-                .await?,
+                create_tray_menu(app_handle, Some(mode.as_str()), *system_proxy, *tun_mode,).await?,
             ))
         );
 
@@ -377,12 +391,11 @@ fn create_hotkeys(hotkeys: &Option<Vec<String>>) -> HashMap<&str, &str> {
                     let mut parts = item.split(',');
                     match (parts.next(), parts.next()) {
                         (Some(func), Some(key)) => {
-                            // 托盘菜单中的 `accelerator` 属性，在 Linux/Windows 中都不支持小键盘按键的解析
-                            if key.to_uppercase().contains("NUMPAD") {
-                                None
-                            } else {
-                                Some((func, key))
-                            }
+                            // 托盘菜单的 `accelerator` 在 Linux/Windows 下不支持小键盘按键，Windows 下也不支持 Win 键（前端上报为 `CMD`）
+                            let uppercase_key = key.to_uppercase();
+                            let unsupported =
+                                uppercase_key.contains("NUMPAD") || (cfg!(windows) && uppercase_key.contains("CMD"));
+                            if unsupported { None } else { Some((func, key)) }
                         }
                         _ => None,
                     }
@@ -552,7 +565,6 @@ async fn create_tray_menu(
     mode: Option<&str>,
     system_proxy_enabled: bool,
     tun_mode_enabled: bool,
-    tun_mode_available: bool,
 ) -> Result<tauri::menu::Menu<Wry>> {
     let current_proxy_mode = mode.unwrap_or("");
 
@@ -634,7 +646,7 @@ async fn create_tray_menu(
         app_handle,
         MenuIds::TUN_MODE,
         &texts.tun_mode,
-        tun_mode_available,
+        true,
         tun_mode_enabled,
         hotkeys.get("toggle_tun_mode").copied(),
     )?;
@@ -649,7 +661,10 @@ async fn create_tray_menu(
     let separator = &PredefinedMenuItem::separator(app_handle)?;
 
     // 动态构建菜单项
-    let mut menu_items: Vec<&dyn IsMenuItem<Wry>> = vec![open_window, separator];
+    let summary = SUMMARY.lock().clone();
+    let node_label = summary.map_or_else(|| "切换节点…".to_owned(), |value| format!("切换节点 · {value}"));
+    let select_node = MenuItem::with_id(app_handle, SELECT_NODE, node_label, true, None::<&str>)?;
+    let mut menu_items: Vec<&dyn IsMenuItem<Wry>> = vec![open_window, &select_node, separator];
 
     if show_outbound_modes_inline {
         menu_items.extend_from_slice(&[
@@ -739,6 +754,13 @@ fn on_menu_event(_: &AppHandle, event: MenuEvent) {
                     // 错误已在 change_clash_mode 内部记录，此处显式忽略返回值
                     let _ = feat::change_clash_mode(final_mode.into()).await;
                 }
+            }
+            SELECT_NODE => {
+                use tauri::Emitter as _;
+                if !lightweight::exit_lightweight_mode().await {
+                    WindowManager::show_main_window().await;
+                }
+                let _ = handle::Handle::app_handle().emit("muacloud://show-nodes", ());
             }
             MenuIds::DASHBOARD => {
                 logging!(info, Type::Tray, "托盘菜单点击: 打开窗口");

@@ -21,6 +21,7 @@ import {
 } from '@mui/material'
 import { useLockFn } from 'ahooks'
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router'
 
 import { XboardPage } from '@/components/xboard/xboard-page'
 import {
@@ -64,6 +65,7 @@ const formatAccountMoney = (value: unknown, currency = 'CNY') =>
   }).format(numberValue(value) / 100)
 
 const AccountPage = () => {
+  const navigate = useNavigate()
   const {
     session,
     userInfo,
@@ -73,6 +75,8 @@ const AccountPage = () => {
     refreshAccount,
     logout,
     accountHydrated,
+    lastError,
+    appConfig,
   } = useXboard()
   const [message, setMessage] = useState('')
   const [messageType, setMessageType] = useState<'success' | 'error' | 'info'>(
@@ -121,10 +125,12 @@ const AccountPage = () => {
     setMessage('')
     try {
       await client.resetSecurity(session.authData)
-      await refreshAccount()
-      setMessageType('success')
+      const synced = await refreshAccount()
+      setMessageType(synced ? 'success' : 'info')
       setMessage(
-        '订阅安全已重置，本地订阅 token 已刷新。请重新连接以热更新配置。',
+        synced
+          ? '订阅已重置并同步。'
+          : '订阅已重置，请刷新账户以同步新的订阅。',
       )
     } catch (error) {
       setMessageType('error')
@@ -237,7 +243,7 @@ const AccountPage = () => {
   return (
     <XboardPage
       title="我的账户"
-      subtitle="账号、订阅和安全状态会随云端实时同步。"
+      subtitle={userInfo?.email ?? session.email}
       action={
         <Stack direction="row" spacing={1}>
           <Button
@@ -266,18 +272,71 @@ const AccountPage = () => {
       }
     >
       <Stack spacing={2}>
+        {lastError && <Alert severity="warning">{lastError}</Alert>}
+        <Stack direction="row" spacing={1}>
+          <Button variant="outlined" onClick={() => navigate('/plans')}>
+            套餐与续费
+          </Button>
+          <Button onClick={() => navigate('/orders')}>我的订单</Button>
+          {![false, 0, '0', 'false'].includes(
+            appConfig?.features?.enable_traffic_log ??
+              remote.bootstrap?.features?.enable_traffic_log,
+          ) && (
+            <Button onClick={() => navigate('/traffic-records')}>
+              流量明细
+            </Button>
+          )}
+          {![false, 0, '0', 'false'].includes(
+            appConfig?.features?.enable_ticket_system ??
+              remote.bootstrap?.features?.enable_ticket_system,
+          ) && (
+            <Button onClick={() => navigate('/tickets')}>联系客户支持</Button>
+          )}
+        </Stack>
         {message && <Alert severity={messageType}>{message}</Alert>}
 
-        <Grid container spacing={1.5}>
-          <Grid size={{ xs: 12, md: 4 }}>
+        <Grid
+          container
+          spacing={0}
+          sx={{
+            border: '1px solid var(--panel-border-color)',
+            borderRadius: 3,
+            overflow: 'hidden',
+            bgcolor: 'background.paper',
+            boxShadow: 'var(--panel-shadow)',
+            px: 1,
+            py: 0.5,
+            '& > * > div': {
+              border: 'none',
+              borderRadius: 0,
+              boxShadow: 'none',
+              p: 1.75,
+            },
+            '& > *:nth-child(n + 4)': {
+              borderTop: '1px solid',
+              borderColor: 'divider',
+            },
+          }}
+        >
+          <Grid size={{ xs: 12, sm: 6, md: 4 }}>
             <XboardMetric
-              label="邮箱"
-              value={userInfo?.email ?? session.email ?? '-'}
-              valueSx={{
-                fontSize: 16,
-                lineHeight: 1.35,
-                overflowWrap: 'anywhere',
-              }}
+              label="剩余流量"
+              value={
+                Number(subscribeInfo?.transfer_enable) > 0
+                  ? formatBytes(
+                      Math.max(
+                        0,
+                        Number(subscribeInfo?.transfer_enable) - used,
+                      ),
+                    )
+                  : '—'
+              }
+              helper={
+                subscribeInfo?.reset_day != null &&
+                Number(subscribeInfo.reset_day) >= 0
+                  ? '距离重置 ' + Number(subscribeInfo.reset_day) + ' 天'
+                  : undefined
+              }
             />
           </Grid>
           <Grid size={{ xs: 12, sm: 6, md: 4 }}>
@@ -285,29 +344,48 @@ const AccountPage = () => {
               label="套餐"
               value={
                 subscribeInfo?.plan?.name ??
-                (accountHydrated ? '未开通' : '同步中…')
+                (accountHydrated
+                  ? subscribeInfo?.plan_id === null
+                    ? '未开通'
+                    : '—'
+                  : lastError
+                    ? '暂不可用'
+                    : '同步中…')
               }
             />
           </Grid>
           <Grid size={{ xs: 12, sm: 6, md: 4 }}>
-            <XboardMetric label="已用流量" value={formatBytes(used)} />
+            <XboardMetric
+              label="已用流量"
+              value={accountHydrated ? formatBytes(used) : '—'}
+            />
           </Grid>
           <Grid size={{ xs: 12, sm: 6, md: 4 }}>
             <XboardMetric
               label="到期时间"
-              value={formatDateTime(subscribeInfo?.expired_at)}
+              value={
+                accountHydrated && subscribeInfo?.expired_at !== undefined
+                  ? formatDateTime(subscribeInfo?.expired_at)
+                  : '—'
+              }
             />
           </Grid>
           <Grid size={{ xs: 12, sm: 6, md: 4 }}>
             <XboardMetric
               label="余额"
-              value={formatAccountMoney(balance, currency)}
+              value={
+                accountHydrated ? formatAccountMoney(balance, currency) : '—'
+              }
             />
           </Grid>
           <Grid size={{ xs: 12, sm: 6, md: 4 }}>
             <XboardMetric
-              label="返利"
-              value={formatAccountMoney(commissionBalance, currency)}
+              label="可用返利"
+              value={
+                accountHydrated
+                  ? formatAccountMoney(commissionBalance, currency)
+                  : '—'
+              }
             />
           </Grid>
         </Grid>

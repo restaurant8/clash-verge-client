@@ -10,7 +10,6 @@ import {
   Typography,
 } from '@mui/material'
 import { useTheme } from '@mui/material/styles'
-import { useQuery } from '@tanstack/react-query'
 import { defaultRangeExtractor, useVirtualizer } from '@tanstack/react-virtual'
 import { useLockFn } from 'ahooks'
 import {
@@ -26,13 +25,13 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useLocation } from 'react-router'
-import { delayGroup, healthcheckProxyProvider } from 'tauri-plugin-mihomo-api'
+import { delayGroup } from 'tauri-plugin-mihomo-api'
 
 import { BaseEmpty } from '@/components/base'
 import { useProxySelection } from '@/hooks/use-proxy-selection'
 import { useVerge } from '@/hooks/use-verge'
-import { useProxiesData } from '@/providers/app-data-context'
-import { calcuProxies, updateProxyChainConfigInRuntime } from '@/services/cmds'
+import { useLiveProxyView, useProxiesData } from '@/providers/app-data-context'
+import { updateProxyChainConfigInRuntime } from '@/services/cmds'
 import delayManager from '@/services/delay'
 import { debugLog } from '@/utils/debug'
 
@@ -81,16 +80,7 @@ export const ProxyGroups = (props: Props) => {
     hideGroupTypes,
   } = props
 
-  // Drive 3s polling on the shared TQ cache; data is read via granular context below
-  useQuery({
-    queryKey: ['getProxies'],
-    queryFn: calcuProxies,
-    refetchInterval: 3000,
-    refetchIntervalInBackground: false,
-    staleTime: 1500,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-  })
+  useLiveProxyView()
 
   const [proxyChain, setProxyChain] = useState<ProxyChainItem[]>(() => {
     try {
@@ -417,36 +407,22 @@ export const ProxyGroups = (props: Props) => {
 
       debugLog(`[ProxyGroups] 找到代理数量: ${proxies.length}`)
 
-      const providers = new Set(
-        proxies.map((p) => p!.provider!).filter(Boolean),
-      )
-
-      if (providers.size) {
-        debugLog(`[ProxyGroups] 发现提供者，数量: ${providers.size}`)
-        Promise.allSettled(
-          [...providers].map((p) => healthcheckProxyProvider(p)),
-        ).then(() => {
-          debugLog(`[ProxyGroups] 提供者健康检查完成`)
-          onProxies()
-        })
-      }
-
-      const names = proxies.filter((p) => !p!.provider).map((p) => p!.name)
-      debugLog(`[ProxyGroups] 过滤后需要测试的代理数量: ${names.length}`)
-
+      // One native check preserves the pinned exit and avoids generating
+      // a second measurement request per node in large provider groups.
       const url = delayManager.getUrl(groupName)
-      debugLog(`[ProxyGroups] 测试URL: ${url}, 超时: ${timeout}ms`)
-
       try {
-        await Promise.race([
-          delayManager.checkListDelay(names, groupName, timeout),
-          delayGroup(groupName, url, timeout).then((result) => {
-            debugLog(
-              `[ProxyGroups] getGroupProxyDelays返回结果数量:`,
-              Object.keys(result || {}).length,
+        const result = await delayGroup(groupName, url, timeout, true)
+        let count = 0
+        for (const proxy of proxies) {
+          if (proxy)
+            delayManager.setDelay(
+              proxy.name,
+              groupName,
+              result[proxy.name] ?? 0,
             )
-          }), // 查询group delays 将清除fixed(不关注调用结果)
-        ])
+          if (++count % 400 === 0)
+            await new Promise((resolve) => window.setTimeout(resolve, 0))
+        }
         debugLog(`[ProxyGroups] 延迟测试完成，组: ${groupName}`)
       } catch (error) {
         console.error(`[ProxyGroups] 延迟测试出错，组: ${groupName}`, error)

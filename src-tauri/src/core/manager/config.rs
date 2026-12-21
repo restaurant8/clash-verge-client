@@ -140,6 +140,8 @@ impl CoreManager {
         match self.reload_config(path).await {
             Ok(_) => {
                 Config::runtime().await.apply();
+                #[cfg(target_os = "macos")]
+                crate::utils::resolve::dns::sync_running_dns();
                 logging!(info, Type::Core, "Configuration applied");
                 Ok(())
             }
@@ -149,6 +151,7 @@ impl CoreManager {
                     Type::Core,
                     "Failed to apply configuration by mihomo api, restart core to apply it, error msg: {err}"
                 );
+                handle::Handle::notice_message("info", "网络配置需要重启本地服务，连接可能短暂中断");
                 match self.restart_core().await {
                     Ok(_) => {
                         Config::runtime().await.apply();

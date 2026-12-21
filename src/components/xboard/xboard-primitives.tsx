@@ -23,10 +23,10 @@ export const XboardPanel = ({ title, action, children, sx }: PanelProps) => (
     elevation={0}
     sx={[
       {
-        p: 2,
+        p: 2.5,
         border: '1px solid',
         borderColor: 'var(--panel-border-color)',
-        borderRadius: 1,
+        borderRadius: 3,
         bgcolor: 'var(--surface-color)',
         boxShadow: 'var(--panel-shadow)',
       },
@@ -44,7 +44,7 @@ export const XboardPanel = ({ title, action, children, sx }: PanelProps) => (
           minWidth: 0,
         }}
       >
-        <Typography variant="subtitle1" sx={{ minWidth: 0, fontWeight: 800 }}>
+        <Typography variant="subtitle1" sx={{ minWidth: 0, fontWeight: 650 }}>
           {title}
         </Typography>
         {action}
@@ -71,9 +71,11 @@ export const XboardMetric = ({
     sx={[
       {
         minWidth: 0,
-        minHeight: 86,
+        height: '100%',
+        minHeight: 74,
+        boxSizing: 'border-box',
         p: 1.5,
-        borderRadius: 1,
+        borderRadius: 3,
         bgcolor: 'var(--surface-color)',
         border: '1px solid',
         borderColor: 'var(--panel-border-color)',
@@ -90,7 +92,9 @@ export const XboardMetric = ({
       sx={[
         {
           mt: 0.25,
-          fontWeight: 800,
+          fontWeight: 600,
+          fontVariantNumeric: 'tabular-nums',
+          fontSize: 18,
           lineHeight: 1.35,
           overflowWrap: 'break-word',
           wordBreak: 'normal',
@@ -135,14 +139,14 @@ export const XboardEmpty = ({
       justifyContent: 'center',
       textAlign: 'center',
       p: 3,
-      border: '1px dashed',
+      border: '1px solid',
       borderColor: 'var(--empty-border-color)',
-      borderRadius: 1,
+      borderRadius: 3,
       bgcolor: 'var(--surface-color)',
     }}
   >
     <Stack spacing={1.2} sx={{ alignItems: 'center' }}>
-      <Typography variant="subtitle1" sx={{ fontWeight: 800 }}>
+      <Typography variant="subtitle1" sx={{ fontWeight: 650 }}>
         {title}
       </Typography>
       {description && (
@@ -187,7 +191,7 @@ export const XboardActionButton = ({
   <Button
     variant="contained"
     disableElevation
-    sx={{ borderRadius: 1, fontWeight: 800, minHeight: 42 }}
+    sx={{ borderRadius: 2, fontWeight: 600, minHeight: 40 }}
     {...props}
   >
     {children}

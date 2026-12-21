@@ -549,6 +549,28 @@ pub(super) async fn stop_core_by_service() -> Result<()> {
     Ok(())
 }
 
+// Opening the main window must not wait for the service client's full
+// reconnect policy. Allow a brief grace period for a booting Windows service.
+pub(crate) async fn startup_service_available() -> bool {
+    #[cfg(windows)]
+    if crate::utils::windows_service::confirmed_inactive().await {
+        return false;
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if is_service_available().await.is_ok() {
+                return true;
+            }
+            if !cfg!(windows) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// 检查服务是否正在运行
 pub async fn is_service_available() -> Result<()> {
     if let Err(e) = Path::metadata(clash_verge_service_ipc::IPC_PATH.as_ref()) {
@@ -665,28 +687,28 @@ impl ServiceManager {
             ServiceStatus::Ready => logging!(info, Type::Service, "服务就绪，直接启动"),
             ServiceStatus::NeedsReinstall | ServiceStatus::ReinstallRequired => {
                 logging!(info, Type::Service, "服务需要重装，执行重装流程");
-                run_service_command(reinstall_service, "reinstall service")?;
+                run_service_command(reinstall_service, "reinstall service").await?;
                 wait_for_service_ipc(self).await?;
             }
             ServiceStatus::ForceReinstallRequired => {
                 logging!(info, Type::Service, "服务需要强制重装，执行强制重装流程");
-                run_service_command(force_reinstall_service, "force reinstall service")?;
+                run_service_command(force_reinstall_service, "force reinstall service").await?;
                 wait_for_service_ipc(self).await?;
             }
             ServiceStatus::InstallRequired => {
                 logging!(info, Type::Service, "需要安装服务，执行安装流程");
-                run_service_command(install_service, "install service")?;
+                run_service_command(install_service, "install service").await?;
                 wait_for_service_ipc(self).await?;
                 if clash_verge_service_ipc::is_reinstall_service_needed().await {
                     logging!(info, Type::Service, "服务版本不匹配，执行重装流程");
                     self.set_status(ServiceStatus::NeedsReinstall);
-                    run_service_command(reinstall_service, "reinstall service")?;
+                    run_service_command(reinstall_service, "reinstall service").await?;
                     wait_for_service_ipc(self).await?;
                 }
             }
             ServiceStatus::UninstallRequired => {
                 logging!(info, Type::Service, "服务需要卸载，执行卸载流程");
-                run_service_command(uninstall_service, "uninstall service")?;
+                run_service_command(uninstall_service, "uninstall service").await?;
                 self.set_status(ServiceStatus::Unavailable("Service Uninstalled".into()));
             }
             ServiceStatus::Unavailable(reason) => {
@@ -699,8 +721,14 @@ impl ServiceManager {
     }
 }
 
-fn run_service_command(operation: impl FnOnce() -> Result<()>, label: &'static str) -> Result<()> {
-    tokio::task::block_in_place(operation).with_context(|| format!("{label} failed"))
+async fn run_service_command(
+    operation: impl FnOnce() -> Result<()> + Send + 'static,
+    label: &'static str,
+) -> Result<()> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .context("service worker failed")?
+        .with_context(|| format!("{label} failed"))
 }
 
 pub static SERVICE_MANAGER: Lazy<ServiceManager> = Lazy::new(|| ServiceManager {

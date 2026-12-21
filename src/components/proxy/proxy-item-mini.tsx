@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 
 import { BaseLoading } from '@/components/base'
 import { useProxyDelayState } from '@/hooks/use-proxy-delay-state'
+import { useDelayDisplay } from '@/providers/delay-display-context'
 import delayManager from '@/services/delay'
 
 interface Props {
@@ -17,10 +18,11 @@ interface Props {
 // 多列布局
 export const ProxyItemMini = (props: Props) => {
   const { group, proxy, selected, showType = true, onClick } = props
+  const { formatDelay } = useDelayDisplay()
 
   const { t } = useTranslation()
 
-  // -1/<=0 为不显示，-2 为 loading
+  // -1 未测速，-2 测速中，0 超时
   const { delayValue, isPreset, timeout, onDelay } = useProxyDelayState(
     proxy,
     group.name,
@@ -42,7 +44,7 @@ export const ProxyItemMini = (props: Props) => {
         },
         ({ palette: { mode, primary } }) => {
           const bgcolor = mode === 'light' ? '#ffffff' : '#24252f'
-          const showDelay = delayValue > 0
+          const showDelay = delayValue >= 0
           const selectColor = mode === 'light' ? primary.main : primary.light
 
           return {
@@ -152,7 +154,12 @@ export const ProxyItemMini = (props: Props) => {
         )}
       </Box>
       <Box
-        sx={{ ml: 0.5, color: 'primary.main', display: isPreset ? 'none' : '' }}
+        sx={{
+          ml: 0.5,
+          flexShrink: 0,
+          color: 'primary.main',
+          display: isPreset ? 'none' : '',
+        }}
       >
         {delayValue === -2 && (
           <Widget>
@@ -189,12 +196,15 @@ export const ProxyItemMini = (props: Props) => {
             }}
             sx={({ palette }) => ({
               color: delayManager.formatDelayColor(delayValue, timeout),
+              whiteSpace: 'nowrap',
+              fontVariantNumeric: 'tabular-nums',
+              textTransform: 'none',
               ...(!proxy.provider
                 ? { ':hover': { bgcolor: alpha(palette.primary.main, 0.15) } }
                 : {}),
             })}
           >
-            {delayManager.formatDelay(delayValue, timeout)}
+            {formatDelay(delayValue, timeout, proxy)}
           </Widget>
         )}
         {proxy.type !== 'Direct' &&

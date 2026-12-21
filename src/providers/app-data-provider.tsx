@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { listen } from '@tauri-apps/api/event'
 import type React from 'react'
-import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   getBaseConfig,
   getRuleProviders,
@@ -17,6 +17,7 @@ import {
   getSystemProxy,
 } from '@/services/cmds'
 import { queryClient } from '@/services/query-client'
+import { CoreReadTimeout, readCore } from '@/services/xboard/nodes'
 import { isTauriRuntime } from '@/utils/tauri'
 
 import {
@@ -33,7 +34,8 @@ const TQ_MIHOMO = {
   refetchOnWindowFocus: false,
   refetchOnReconnect: false,
   staleTime: 1500,
-  retry: 3,
+  retry: (attempt: number, error: unknown) =>
+    !(error instanceof CoreReadTimeout) && attempt < 3,
   retryDelay: (attempt: number) => Math.min(200 * 2 ** attempt, 3000),
 } as const
 
@@ -57,6 +59,7 @@ export const AppDataProvider = ({
   children: React.ReactNode
 }) => {
   const { verge } = useVerge()
+  const [proxyViewers, setProxyViewers] = useState(0)
 
   const {
     data: proxiesData,
@@ -65,8 +68,28 @@ export const AppDataProvider = ({
   } = useQuery({
     queryKey: ['getProxies'],
     queryFn: calcuProxies,
+    // A single node can be referenced by dozens of groups. Avoid walking
+    // the full graph again to compare it with the previous snapshot.
+    structuralSharing: false,
     ...TQ_MIHOMO,
+    // NetworkMonitor owns the bounded follow-up reads. Do not multiply retries.
+    retry: false,
+    // The core runs its own health checks. Only read its latest snapshot, on
+    // one clock shared by the simple list, the home chooser and strategy groups.
+    refetchInterval: (query) =>
+      proxyViewers > 0 && query.state.status === 'success' ? 3000 : false,
+    refetchIntervalInBackground: false,
   })
+
+  const watchProxyView = useCallback(() => {
+    setProxyViewers((count) => count + 1)
+    // An already open app might have a stale snapshot. Reuse any pending read.
+    void queryClient.refetchQueries(
+      { queryKey: ['getProxies'], type: 'active', stale: true },
+      { cancelRefetch: false },
+    )
+    return () => setProxyViewers((count) => count - 1)
+  }, [])
 
   const {
     data: clashConfig,
@@ -74,25 +97,31 @@ export const AppDataProvider = ({
     refetch: _refetchClashConfig,
   } = useQuery({
     queryKey: ['getClashConfig'],
-    queryFn: getBaseConfig,
+    queryFn: () => readCore(getBaseConfig()),
     ...TQ_MIHOMO,
   })
 
   const { data: proxyProviders, refetch: _refetchProxyProviders } = useQuery({
     queryKey: ['getProxyProviders'],
+    enabled: false,
+    structuralSharing: false,
     queryFn: calcuProxyProviders,
     ...TQ_MIHOMO,
   })
 
   const { data: ruleProviders, refetch: _refetchRuleProviders } = useQuery({
     queryKey: ['getRuleProviders'],
+    enabled: false,
+    structuralSharing: false,
     queryFn: getRuleProviders,
     ...TQ_MIHOMO,
   })
 
   const { data: rulesData, refetch: _refetchRules } = useQuery({
     queryKey: ['getRules'],
-    queryFn: getRules,
+    enabled: !!proxiesData,
+    queryFn: () => readCore(getRules()),
+    structuralSharing: false,
     ...TQ_MIHOMO,
   })
 
@@ -116,12 +145,18 @@ export const AppDataProvider = ({
     retry: 1,
   })
 
-  const refreshProxy = useStableFn(_refetchProxy)
+  const refreshProxy = useStableFn(() =>
+    _refetchProxy({ cancelRefetch: false }),
+  )
   const refreshClashConfig = useStableFn(_refetchClashConfig)
   const refreshRules = useStableFn(_refetchRules)
   const refreshSysproxy = useStableFn(_refetchSysproxy)
-  const refreshProxyProviders = useStableFn(_refetchProxyProviders)
-  const refreshRuleProviders = useStableFn(_refetchRuleProviders)
+  const refreshProxyProviders = useStableFn(() =>
+    _refetchProxyProviders({ cancelRefetch: false }),
+  )
+  const refreshRuleProviders = useStableFn(() =>
+    _refetchRuleProviders({ cancelRefetch: false }),
+  )
 
   useEffect(() => {
     if (!isTauriRuntime()) return
@@ -130,6 +165,8 @@ export const AppDataProvider = ({
     let lastUpdateTime = 0
     const refreshThrottle = 800
     const cleanupFns: Array<() => void> = []
+    let disposed = false
+    const register = (fn: () => void) => (disposed ? fn() : cleanupFns.push(fn))
 
     const handleProfileChanged = (event: { payload: string }) => {
       const newProfileId = event.payload
@@ -144,9 +181,11 @@ export const AppDataProvider = ({
       lastUpdateTime = now
       void queryClient.invalidateQueries({ queryKey: ['getProfiles'] })
       refreshProxy().catch(() => {})
-      refreshProxyProviders().catch(() => {})
-      refreshRules().catch(() => {})
-      refreshRuleProviders().catch(() => {})
+      if (queryClient.getQueryData(['getProxyProviders']))
+        void refreshProxyProviders()
+      void refreshRules()
+      if (queryClient.getQueryData(['getRuleProviders']))
+        void refreshRuleProviders()
     }
 
     const handleRefreshProxy = () => {
@@ -166,7 +205,7 @@ export const AppDataProvider = ({
           'profile-changed',
           handleProfileChanged,
         )
-        cleanupFns.push(unlistenProfile)
+        register(unlistenProfile)
       } catch (error) {
         console.error('[AppDataProvider] 监听 Profile 事件失败:', error)
       }
@@ -176,7 +215,7 @@ export const AppDataProvider = ({
           'muacloud://refresh-profiles',
           handleRefreshProfiles,
         )
-        cleanupFns.push(unlistenProfiles)
+        register(unlistenProfiles)
       } catch (error) {
         console.error('[AppDataProvider] 监听 Profiles 刷新事件失败:', error)
       }
@@ -186,7 +225,7 @@ export const AppDataProvider = ({
           'muacloud://refresh-proxy-config',
           handleRefreshProxy,
         )
-        cleanupFns.push(unlistenProxy)
+        register(unlistenProxy)
       } catch (error) {
         console.warn('[AppDataProvider] 设置 Tauri 事件监听器失败:', error)
       }
@@ -195,6 +234,7 @@ export const AppDataProvider = ({
     void initializeListeners()
 
     return () => {
+      disposed = true
       cleanupFns.forEach((fn) => {
         try {
           fn()
@@ -295,6 +335,7 @@ export const AppDataProvider = ({
 
   const refreshersValue = useMemo(
     () => ({
+      watchProxyView,
       refreshProxy,
       refreshClashConfig,
       refreshRules,
@@ -304,6 +345,7 @@ export const AppDataProvider = ({
       refreshAll,
     }),
     [
+      watchProxyView,
       refreshProxy,
       refreshClashConfig,
       refreshRules,

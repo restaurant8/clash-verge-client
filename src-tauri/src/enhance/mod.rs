@@ -797,7 +797,8 @@ pub async fn enhance() -> Result<(Mapping, HashSet<String>, HashMap<String, Resu
         process_profile_items(config, exists_keys, result_map, merge_item, script_item, &profile_name).await;
 
     // 手动覆盖后恢复 app 权威字段。
-    let config = enforce_control_plane(config, control_plane);
+    let mut config = enforce_control_plane(config, control_plane);
+    tun::ensure_mtu(&mut config);
     let config = enforce_dns_ipv6(config, dns_ipv6);
 
     // 远程下发的 DNS 策略排在最后,本地设置与手动覆写都顶不掉。

@@ -38,6 +38,12 @@ pub async fn update_launch() -> Result<()> {
 pub fn get_launch_status() -> Result<bool> {
     #[cfg(target_os = "windows")]
     {
+        use tauri::Manager as _;
+        if let Some(start) = Handle::app_handle().try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+            && start.is_enabled()?
+        {
+            return Ok(true);
+        }
         let enabled = schtasks::is_auto_launch_enabled();
         if let Ok(status) = enabled {
             logging!(info, Type::System, "Auto-launch status (scheduled task): {status}");

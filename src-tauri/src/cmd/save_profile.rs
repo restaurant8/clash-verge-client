@@ -180,6 +180,8 @@ async fn handle_saved_profile_file(
     );
     match CoreManager::global().update_config_forced().await {
         Ok(outcome) if outcome.is_valid() => {
+            // A hot reload can reset a selector just like a profile switch.
+            crate::config::profiles::activate_selected_nodes().stringify_err()?;
             handle::Handle::refresh_clash();
             Ok(ValidationOutcome::Valid)
         }

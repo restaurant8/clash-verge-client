@@ -31,7 +31,7 @@
     }
 
     &__left {
-      flex: 0 0 188px;
+      flex: 0 0 178px;
       display: flex;
       height: 100%;
       width: 100%;
@@ -48,11 +48,10 @@
       background: var(--surface-color);
 
       .the-logo {
-        // 顶部品牌区域隐藏：窗口标题栏已有品牌，侧边栏不再重复显示。
-        display: none;
-
+        display: flex;
+        > div:first-child { gap: 10px; }
         position: relative;
-        flex: 0 0 58px;
+        flex: 0 0 68px;
         height: 100%;
         padding: 0 20px;
         flex-direction: column;
@@ -69,6 +68,7 @@
         .brand-logo {
           width: auto;
           height: 30px;
+          border-radius: 8px;
           max-width: 100%;
           object-fit: contain;
         }
@@ -80,21 +80,22 @@
           justify-content: center;
           line-height: 1.15;
 
+
           span {
             max-width: 125px;
             line-height: 1.2;
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
-            font-size: 16px;
-            font-weight: 800;
+            font-size: 17px;
+            font-weight: 700;
           }
 
           small {
             margin-top: 3px;
             color: var(--primary-main);
             font-size: 10px;
-            font-weight: 800;
+            font-weight: 700;
             letter-spacing: 0;
             text-transform: uppercase;
           }
@@ -111,21 +112,28 @@
       }
 
       .the-menu {
-        // 撑满 logo(已隐藏)与流量图之间的空间，菜单项均匀分布、自适应窗口高度，
-        // 避免下方留白。
         flex: 1 1 auto;
         display: flex;
         flex-direction: column;
-        justify-content: space-evenly;
+        justify-content: flex-start;
+        > li { padding: 0; }
+        .MuiListItemIcon-root { min-width: 34px; }
+        @media (min-height: 670px) {
+          > li:has([data-menu-section]) { margin-top: 9px; }
+        }
+        .MuiListItemIcon-root svg { font-size: 21px; }
+        .MuiListItemText-primary { font-size: 14px; }
+
         overflow-y: auto;
         margin-bottom: 0px;
-        padding: 8px 0;
+        padding: 3px 0;
         scrollbar-width: none;
 
         .MuiListItemButton-root {
-          min-height: 36px;
-          margin: 2px 10px;
-          border-radius: 6px;
+          height: 40px;
+          min-height: 40px;
+          margin: 2px 12px;
+          border-radius: 9px;
         }
 
         &::-webkit-scrollbar {
@@ -135,7 +143,7 @@
       }
 
       .the-traffic {
-        flex: 0 0 60px;
+        flex: 0 0 auto;
 
         > div {
           margin: 0 auto;
@@ -190,16 +198,6 @@
         align-self: stretch;
         flex: 1 1 auto;
       }
-    }
-
-    .layout-content__left .the-logo {
-      flex: 1 0 58px;
-      margin-top: 10px;
-      margin-left: 10px;
-      padding-top: 5px;
-      padding-left: 10px;
-      padding-right: 20px;
-      padding-bottom: 16px;
     }
 
     .layout-content__right .the-content {

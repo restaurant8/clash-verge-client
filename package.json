@@ -1,6 +1,6 @@
 {
   "name": "muacloud-client",
-  "version": "2.5.6",
+  "version": "2.6.0",
   "license": "GPL-3.0-only",
   "scripts": {
     "prepare": "husky || true",
@@ -31,6 +31,7 @@
     "i18n:check": "node scripts/cleanup-unused-i18n.mjs",
     "i18n:format": "node scripts/cleanup-unused-i18n.mjs --align --apply",
     "i18n:types": "node scripts/generate-i18n-keys.mjs",
+    "test:desktop": "node --test tests/desktop.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

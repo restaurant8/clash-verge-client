@@ -1,61 +1,99 @@
-import { delayProxyByName, ProxyDelay } from 'tauri-plugin-mihomo-api'
+import { delayProxyByName } from 'tauri-plugin-mihomo-api'
 
+import { referenceDelay } from '@/services/xboard/nodes'
 import { debugLog } from '@/utils/debug'
 
 const hashKey = (name: string, group: string) => `${group ?? ''}::${name}`
 
-const DISPLAY_DELAY_GREEN_CEILING = 199
 const DEFAULT_DELAY_DISPLAY_SCALE = 0.5
 const MIN_DELAY_DISPLAY_SCALE = 0.1
 const MAX_DELAY_DISPLAY_SCALE = 1
-const DISPLAY_DELAY_PERCENTAGE_SCALE = [
-  { limit: 120, ratio: 0.85 },
-  { limit: 250, ratio: 0.45 },
-  { limit: 500, ratio: 0.12 },
-  { limit: 1000, ratio: 0.018 },
-  { limit: Number.POSITIVE_INFINITY, ratio: 0.001 },
-]
-
-let delayDisplayScale = DEFAULT_DELAY_DISPLAY_SCALE
 
 const clampDelayDisplayScale = (scale: number) =>
-  Math.min(
-    MAX_DELAY_DISPLAY_SCALE,
-    Math.max(MIN_DELAY_DISPLAY_SCALE, scale),
-  )
+  Math.min(MAX_DELAY_DISPLAY_SCALE, Math.max(MIN_DELAY_DISPLAY_SCALE, scale))
 
-export const setDelayDisplayScale = (scale?: number) => {
-  delayDisplayScale = Number.isFinite(scale)
-    ? clampDelayDisplayScale(scale as number)
-    : DEFAULT_DELAY_DISPLAY_SCALE
+export const isDelayTimeout = (delay: number, timeout: number) =>
+  !Number.isFinite(delay) || delay === 0 || delay >= timeout || delay > 1e5
+
+export async function measureDelay(
+  request: () => Promise<{ delay: number }>,
+  timeout: number,
+) {
+  for (let attempt = 0; ; attempt++) {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const start = Date.now()
+    try {
+      const { delay } = await Promise.race([
+        request(),
+        new Promise<{ delay: number }>((resolve) => {
+          timer = setTimeout(() => resolve({ delay: 0 }), timeout)
+        }),
+      ])
+      if (attempt === 0 && isDelayTimeout(delay, timeout)) continue
+      return { delay, elapsed: Date.now() - start }
+    } catch (error) {
+      if (attempt > 0 || !/timeout|timed out|超时/i.test(String(error)))
+        throw error
+    } finally {
+      clearTimeout(timer)
+    }
+  }
 }
 
-const isDelayTimeout = (delay: number, timeout: number) =>
-  delay === 0 || delay >= timeout || delay > 1e5
+type DelayTarget = string | Pick<IProxyItem, 'name' | 'now'> | null
 
-const normalizeReachableDelay = (delay: number, timeout: number) => {
-  const reachableLimit = Math.min(delay, Math.max(1, timeout - 1))
-  let displayed = 0
-  let previousLimit = 0
+// List labels and manual sorting use the same number. Routing and timeouts use raw ms.
+export const createDelayDisplay = (scale = DEFAULT_DELAY_DISPLAY_SCALE) => {
+  const displayScale = Number.isFinite(scale)
+    ? clampDelayDisplayScale(scale)
+    : DEFAULT_DELAY_DISPLAY_SCALE
 
-  for (const segment of DISPLAY_DELAY_PERCENTAGE_SCALE) {
-    const currentLimit = Math.min(reachableLimit, segment.limit)
-    if (currentLimit > previousLimit) {
-      displayed += (currentLimit - previousLimit) * segment.ratio
-      previousLimit = currentLimit
-    }
-
-    if (reachableLimit <= segment.limit) break
+  function value(delay: number, target?: DelayTarget) {
+    const name =
+      typeof target === 'string' ? target : target?.now || target?.name || ''
+    return referenceDelay(name, delay * displayScale)
   }
 
-  return Math.max(
-    1,
-    Math.min(
-      DISPLAY_DELAY_GREEN_CEILING,
-      Math.round(displayed * delayDisplayScale),
-    ),
-  )
+  function sortByDelay<T>(
+    items: readonly T[],
+    timeout: number,
+    readDelay: (item: T) => number,
+    target: (item: T) => DelayTarget,
+  ) {
+    // Compute the region and the rounded value once per row, never inside the comparator.
+    const ranked: { item: T; shown: number; raw: number }[] = []
+    const unavailable: T[] = []
+    for (const item of items) {
+      const raw = readDelay(item)
+      if (raw < 0 || isDelayTimeout(raw, timeout)) unavailable.push(item)
+      else ranked.push({ item, shown: value(raw, target(item)), raw })
+    }
+    ranked.sort((a, b) => a.shown - b.shown || a.raw - b.raw)
+    return ranked.map(({ item }) => item).concat(unavailable)
+  }
+
+  function label(
+    delay: number,
+    timeout: number,
+    compact: boolean,
+    target?: DelayTarget,
+  ) {
+    if (delay === -2) return compact ? 'testing' : '测速中'
+    if (delay < 0) return compact ? '-' : '未测速'
+    if (isDelayTimeout(delay, timeout)) return compact ? 'Timeout' : '超时'
+    return String(value(delay, target))
+  }
+
+  return {
+    sortByDelay,
+    formatDelay: (delay: number, timeout = 10000, target?: DelayTarget) =>
+      label(delay, timeout, true, target),
+    latencyLabel: (delay: number, timeout = 10000, target?: DelayTarget) =>
+      label(delay, timeout, false, target),
+  }
 }
+
+export type DelaySorter = ReturnType<typeof createDelayDisplay>['sortByDelay']
 
 export interface DelayUpdate {
   delay: number
@@ -234,21 +272,22 @@ class DelayManager {
     return update ? update.delay : -1
   }
 
-  /// 暂时修复provider的节点延迟排序的问题
-  getDelayFix(proxy: IProxyItem, group: string) {
-    if (!proxy.provider) {
-      const update = this.getDelayUpdate(proxy.name, group)
-      if (update && (update.delay >= 0 || update.delay === -2)) {
-        return update.delay
-      }
-    }
+  // Both views read the same sample, including nodes supplied by a provider.
+  // A later core health check supersedes a manual result before its cache TTL.
+  getProxyDelayState(proxy: IProxyItem, group: string): DelayUpdate {
+    const cached = this.getDelayUpdate(proxy.name, group)
+    const latest = proxy.history?.at(-1)
+    if (!latest) return cached ?? { delay: -1, updatedAt: 0 }
 
-    // 添加 history 属性的安全检查
-    if (proxy.history && proxy.history.length > 0) {
-      // 0ms以error显示
-      return proxy.history[proxy.history.length - 1].delay || 1e6
-    }
-    return -1
+    const updatedAt = Date.parse(latest.time) || 0
+    if (cached && (cached.delay === -2 || cached.updatedAt >= updatedAt))
+      return cached
+
+    return { delay: latest.delay || 1e6, updatedAt }
+  }
+
+  getDelayFix(proxy: IProxyItem, group: string) {
+    return this.getProxyDelayState(proxy, group).delay
   }
 
   async checkDelay(
@@ -269,25 +308,14 @@ class DelayManager {
       const url = this.getUrl(group)
       debugLog(`[DelayManager] 调用API测试延迟，代理: ${name}, URL: ${url}`)
 
-      // 设置超时处理, delay = 0 为超时
-      const timeoutPromise = new Promise<ProxyDelay>((resolve) => {
-        setTimeout(() => resolve({ delay: 0 }), timeout)
-      })
+      const { delay, elapsed } = await measureDelay(
+        () => delayProxyByName(name, url, timeout),
+        timeout,
+      )
+      const remaining = 500 - (Date.now() - startTime)
+      if (remaining > 0)
+        await new Promise((resolve) => setTimeout(resolve, remaining))
 
-      // 使用Promise.race来实现超时控制
-      const result = await Promise.race([
-        delayProxyByName(name, url, timeout),
-        timeoutPromise,
-      ])
-
-      // 确保至少显示500ms的加载动画
-      const elapsedTime = Date.now() - startTime
-      if (elapsedTime < 500) {
-        await new Promise((resolve) => setTimeout(resolve, 500 - elapsedTime))
-      }
-
-      const delay = result.delay
-      const elapsed = elapsedTime
       debugLog(`[DelayManager] 延迟测试完成，代理: ${name}, 结果: ${delay}ms`)
 
       return this.setDelay(name, group, delay, { elapsed })
@@ -299,6 +327,8 @@ class DelayManager {
       const elapsed = Date.now() - startTime
 
       return this.setDelay(name, group, delay, { elapsed })
+    } finally {
+      if (this.groupListenerMap.has(group)) this.queueGroupNotification(group)
     }
   }
 
@@ -317,7 +347,6 @@ class DelayManager {
 
     let index = 0
     const startTime = Date.now()
-    const listener = this.groupListenerMap.get(group)
 
     const help = async (): Promise<void> => {
       const currName = names[index++]
@@ -336,9 +365,6 @@ class DelayManager {
         }
 
         await this.checkDelay(currName, group, timeout)
-        if (listener) {
-          this.queueGroupNotification(group)
-        }
       } catch (error) {
         console.error(
           `[DelayManager] 批量测试单个代理出错，代理: ${currName}`,
@@ -365,13 +391,6 @@ class DelayManager {
     debugLog(
       `[DelayManager] 批量测试延迟完成，组: ${group}, 总耗时: ${totalTime}ms`,
     )
-  }
-
-  formatDelay(delay: number, timeout = 10000) {
-    if (delay === -1) return '-'
-    if (delay === -2) return 'testing'
-    if (isDelayTimeout(delay, timeout)) return 'Timeout'
-    return `${normalizeReachableDelay(delay, timeout)}`
   }
 
   formatDelayColor(delay: number, timeout = 10000) {

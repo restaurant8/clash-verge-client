@@ -42,8 +42,11 @@ import {
 } from 'tauri-plugin-mihomo-api'
 
 import { TooltipIcon } from '@/components/base'
+import { useVerge } from '@/hooks/use-verge'
 import { useAppRefreshers, useProxiesData } from '@/providers/app-data-context'
+import { useDelayDisplay } from '@/providers/delay-display-context'
 import { updateProxyChainConfigInRuntime } from '@/services/cmds'
+import { isDelayTimeout } from '@/services/delay'
 import { debugLog } from '@/utils/debug'
 
 interface ProxyChainItem {
@@ -102,6 +105,9 @@ const SortableItem = ({
 }: SortableItemProps) => {
   const theme = useTheme()
   const { t } = useTranslation()
+  const { verge } = useVerge()
+  const { latencyLabel } = useDelayDisplay()
+  const timeout = verge?.default_latency_timeout || 10000
   const {
     attributes,
     listeners,
@@ -210,18 +216,14 @@ const SortableItem = ({
 
       {proxy.delay !== undefined && (
         <Chip
-          label={
-            proxy.delay > 0
-              ? `${proxy.delay}ms`
-              : t('shared.labels.timeout') || '超时'
-          }
+          label={latencyLabel(proxy.delay, timeout, proxy.name)}
           size="small"
           color={
-            proxy.delay > 0 && proxy.delay < 200
-              ? 'success'
-              : proxy.delay > 0 && proxy.delay < 800
-                ? 'warning'
-                : 'error'
+            proxy.delay < 0
+              ? 'default'
+              : isDelayTimeout(proxy.delay, timeout)
+                ? 'error'
+                : 'success'
           }
           sx={{ mr: 1, fontSize: '0.7rem', minWidth: 50 }}
         />
@@ -356,12 +358,10 @@ export const ProxyChain = ({
 
         localStorage.removeItem('proxy-chain-group')
         localStorage.removeItem('proxy-chain-exit-node')
-        localStorage.removeItem('proxy-chain-items')
+        // Keep the chain for reconnection. Only the clear action discards it.
 
         await closeAllConnections()
         await refreshProxy()
-
-        onUpdateChain([])
       } catch (error) {
         console.error('Failed to disconnect from proxy chain:', error)
         alert(t('proxies.page.chain.disconnectFailed') || '断开链式代理失败')
@@ -408,15 +408,7 @@ export const ProxyChain = ({
     } finally {
       setIsConnecting(false)
     }
-  }, [
-    proxyChain,
-    isConnected,
-    t,
-    refreshProxy,
-    mode,
-    selectedGroup,
-    onUpdateChain,
-  ])
+  }, [proxyChain, isConnected, t, refreshProxy, mode, selectedGroup])
 
   const proxyChainRef = useRef(proxyChain)
   const onUpdateChainRef = useRef(onUpdateChain)

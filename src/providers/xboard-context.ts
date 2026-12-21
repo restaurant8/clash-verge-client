@@ -1,15 +1,19 @@
 import { createContext, use } from 'react'
 
+import type { usePayment } from '@/hooks/use-payment'
 import type { XboardApiClient } from '@/services/xboard/api'
 import type {
-  XboardConnectionState,
   XboardRecord,
   XboardResourceCache,
   XboardResolvedConfig,
   XboardSession,
 } from '@/services/xboard/types'
 
-export interface XboardContextValue {
+export interface XboardContextValue
+  extends Pick<
+    ReturnType<typeof usePayment>,
+    'payment' | 'beginPayment' | 'manageOrder'
+  > {
   remote: XboardResolvedConfig
   client: XboardApiClient
   session: XboardSession | null
@@ -27,7 +31,7 @@ export interface XboardContextValue {
    * UI 应显示"同步中"等中性状态，而不是把空数据当成"待开通/已过期"。
    */
   accountHydrated: boolean
-  connection: XboardConnectionState
+  profileReady: boolean
   lastError?: string
   /**
    * 离线模式：不登录账号，直接使用本地已导入的订阅（原版订阅模式）。
@@ -37,9 +41,9 @@ export interface XboardContextValue {
   enterOfflineMode: () => void
   exitOfflineMode: () => void
   refreshRemoteConfig: (force?: boolean) => Promise<XboardResolvedConfig>
-  refreshAccount: () => Promise<void>
+  refreshAccount: () => Promise<boolean>
   loadPlans: (force?: boolean) => Promise<void>
-  loadOrders: (force?: boolean) => Promise<void>
+  loadOrders: (force?: boolean) => Promise<XboardRecord[] | undefined>
   loadTickets: (force?: boolean) => Promise<void>
   loadTicketDetail: (id: string, force?: boolean) => Promise<void>
   loadActiveSessions: (force?: boolean) => Promise<void>
@@ -52,8 +56,6 @@ export interface XboardContextValue {
    * 已在服务端失效的强制登出，无法取消，失败时仅强提示用户手动关闭。
    */
   logout: (options?: { force?: boolean }) => Promise<void>
-  connect: () => Promise<void>
-  disconnect: () => Promise<void>
 }
 
 export const XboardContext = createContext<XboardContextValue | null>(null)

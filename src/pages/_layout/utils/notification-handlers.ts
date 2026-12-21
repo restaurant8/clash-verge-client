@@ -23,6 +23,7 @@ export const handleNoticeMessage = (
       navigate('/profile')
       showNotice.error(msg)
     },
+    info: () => showNotice.info(msg),
     'set_config::error': () => showNotice.error(msg),
     update_with_clash_proxy: () =>
       showNotice.success(

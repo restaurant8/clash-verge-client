@@ -4289,7 +4289,7 @@ dependencies = [
 
 [[package]]
 name = "muacloud-client"
-version = "2.5.6"
+version = "2.6.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4318,6 +4318,7 @@ dependencies = [
  "futures",
  "gethostname",
  "getrandom 0.4.2",
+ "http-body-util",
  "log",
  "nanoid",
  "network-interface",
@@ -4336,6 +4337,7 @@ dependencies = [
  "rustls",
  "scopeguard",
  "serde",
+ "serde-xml-rs",
  "serde_json",
  "serde_yaml_ng",
  "smartstring",

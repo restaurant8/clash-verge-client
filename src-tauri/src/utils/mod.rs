@@ -17,4 +17,6 @@ pub mod tmpl;
 #[cfg(target_os = "macos")]
 pub mod tray_speed;
 pub mod window_manager;
+#[cfg(target_os = "windows")]
+pub mod windows_service;
 pub mod yaml_emitter;

@@ -1,15 +1,10 @@
-import yaml from 'js-yaml'
-
 import {
   createProfile,
-  deleteProfile,
-  enhanceProfiles,
   getProfiles,
   patchProfile,
   patchProfilesConfig,
-  restartCore,
+  readProfileFile,
   saveProfileFile,
-  startCore,
 } from '@/services/cmds'
 
 import type { XboardApiClient } from './api'
@@ -41,28 +36,8 @@ const buildProfileOption = (
   allow_auto_update: false,
 })
 
-const findXboardProfile = (
-  items: IProfileItem[],
-  profileName: string,
-  subscribeUrl: string,
-  preferredUid?: string,
-) =>
-  items.find((item) => item.uid === preferredUid) ??
-  items.find((item) => item.url === subscribeUrl) ??
-  items.find((item) => item.uid === XBOARD_PROFILE_UID) ??
-  items.find((item) => item.name === profileName)
-
-const isGeneratedXboardProfile = (
-  item: IProfileItem,
-  profileName: string,
-  subscribeUrl: string,
-) =>
-  item.uid === XBOARD_PROFILE_UID ||
-  item.desc === XBOARD_PROFILE_DESC ||
-  item.url === subscribeUrl ||
-  (item.name === profileName &&
-    item.type === 'local' &&
-    item.option?.allow_auto_update === false)
+const isManaged = (item: IProfileItem) =>
+  item.uid === XBOARD_PROFILE_UID || item.desc === XBOARD_PROFILE_DESC
 
 const extractProfileSubscribeToken = (url?: string) => {
   if (!url) return ''
@@ -79,42 +54,12 @@ const extractProfileSubscribeToken = (url?: string) => {
   }
 }
 
-export const getCachedXboardSubscriptionTokens = async () => {
+export const getActiveSubscriptionToken = async () => {
   const profiles = await getProfiles()
-  const tokens = (profiles.items ?? [])
-    .filter(
-      (item) =>
-        item.uid === XBOARD_PROFILE_UID || item.desc === XBOARD_PROFILE_DESC,
-    )
-    .map((item) => extractProfileSubscribeToken(item.url))
-    .filter(Boolean)
-
-  return [...new Set(tokens)]
-}
-
-const cleanupStaleXboardProfiles = async (
-  activeUid: string,
-  profileName: string,
-  subscribeUrl: string,
-) => {
-  const profiles = await getProfiles()
-  const staleItems = (profiles.items ?? []).filter(
-    (item) =>
-      item.uid &&
-      item.uid !== activeUid &&
-      isGeneratedXboardProfile(item, profileName, subscribeUrl),
-  )
-
-  for (const item of staleItems) {
-    try {
-      await deleteProfile(item.uid)
-    } catch (error) {
-      console.warn('[Xboard] failed to delete stale generated profile', {
-        uid: item.uid,
-        error,
-      })
-    }
-  }
+  const active = profiles.items?.find((item) => item.uid === profiles.current)
+  return active && isManaged(active)
+    ? extractProfileSubscribeToken(active.url)
+    : ''
 }
 
 export const ensureXboardSubscriptionProfile = async (
@@ -122,14 +67,21 @@ export const ensureXboardSubscriptionProfile = async (
   subscribeToken: string,
   remoteConfig: XboardRemoteConfig,
   subscribeInfo?: XboardRecord,
+  isCurrent = () => true,
 ) => {
   const yamlText = await client.subscribeYaml(subscribeToken)
 
-  if (!yamlText.trim()) {
+  if (typeof yamlText !== 'string' || !yamlText.trim()) {
     throw new Error('订阅接口返回空配置')
   }
 
-  yaml.load(yamlText)
+  if (yamlText.trimStart().startsWith('<')) {
+    throw new Error('订阅内容格式错误')
+  }
+
+  // The desktop core validates the file and restores the previous contents on failure.
+  // Avoid parsing a potentially multi-megabyte YAML twice on the UI thread.
+  if (!isCurrent()) throw new Error('账户已切换')
 
   const profileName = `${remoteConfig.APP_NAME} 订阅`
   const subscribeUrl = client.webSubscribeUrl(
@@ -138,7 +90,16 @@ export const ensureXboardSubscriptionProfile = async (
   )
   const profiles = await getProfiles()
   const items = profiles.items ?? []
-  const existing = findXboardProfile(items, profileName, subscribeUrl)
+  const managed = items.filter(isManaged)
+  const existing =
+    managed.find(
+      (item) => item.uid === profiles.current && item.url === subscribeUrl,
+    ) ??
+    managed.find((item) => item.url === subscribeUrl) ??
+    managed.find(
+      (item) => extractProfileSubscribeToken(item.url) === subscribeToken,
+    )
+  if (!isCurrent()) throw new Error('账户已切换')
 
   const buildPatch = (
     uid: string,
@@ -154,12 +115,16 @@ export const ensureXboardSubscriptionProfile = async (
   })
 
   let uid = existing?.uid
-
   if (existing && uid) {
-    await saveProfileFile(uid, yamlText)
+    const previous = await readProfileFile(uid)
+    if (!isCurrent()) throw new Error('账户已切换')
+    if (previous !== yamlText && !(await saveProfileFile(uid, yamlText))) {
+      throw new Error('订阅校验未通过，本次更新未生效')
+    }
+    if (!isCurrent()) throw new Error('账户已切换')
     await patchProfile(uid, buildPatch(uid, existing.option))
   } else {
-    const createdUid = await createProfile(
+    uid = await createProfile(
       {
         type: 'local',
         name: profileName,
@@ -168,49 +133,19 @@ export const ensureXboardSubscriptionProfile = async (
       },
       yamlText,
     )
-    const createdProfiles = await getProfiles()
-    const created = findXboardProfile(
-      createdProfiles.items ?? [],
-      profileName,
-      subscribeUrl,
-      createdUid,
-    )
-
-    if (!created?.uid) {
-      throw new Error('订阅配置已创建，但未找到对应 profile')
-    }
-
-    uid = created.uid
-    await patchProfile(uid, buildPatch(uid, created.option))
+    if (!uid) throw new Error('未能创建订阅配置')
+    if (!isCurrent()) throw new Error('账户已切换')
+    await patchProfile(uid, buildPatch(uid))
   }
 
-  if (!uid) {
-    throw new Error('订阅配置 uid 为空')
+  if (!isCurrent()) throw new Error('账户已切换')
+  // Saving the active profile already validates and hot-reloads it. Switching
+  // profiles also does a full validation, so do it only on an actual switch.
+  if (
+    profiles.current !== uid &&
+    !(await patchProfilesConfig({ current: uid }))
+  ) {
+    throw new Error('无法应用新订阅，请稍后重试')
   }
-
-  const nextProfiles = await getProfiles()
-  const switched = await patchProfilesConfig({
-    ...nextProfiles,
-    current: uid,
-  })
-  if (!switched) {
-    throw new Error('订阅配置校验失败，未能切换到 Xboard profile')
-  }
-
-  await cleanupStaleXboardProfiles(uid, profileName, subscribeUrl)
-
-  const enhanced = await enhanceProfiles()
-  if (!enhanced) {
-    throw new Error('订阅配置生成失败')
-  }
-
   return uid
-}
-
-export const restartCoreForXboard = async () => {
-  try {
-    await restartCore()
-  } catch {
-    await startCore()
-  }
 }

@@ -13,6 +13,7 @@ import {
 
 import { BaseLoading } from '@/components/base'
 import { useProxyDelayState } from '@/hooks/use-proxy-delay-state'
+import { useDelayDisplay } from '@/providers/delay-display-context'
 import delayManager from '@/services/delay'
 
 interface Props {
@@ -44,8 +45,9 @@ const TypeBox = styled('span')(({ theme }) => ({
 
 export const ProxyItem = (props: Props) => {
   const { group, proxy, selected, showType = true, sx, onClick } = props
+  const { formatDelay } = useDelayDisplay()
 
-  // -1/<=0 为不显示，-2 为 loading
+  // -1 未测速，-2 测速中，0 超时
   const { delayValue, isPreset, timeout, onDelay } = useProxyDelayState(
     proxy,
     group.name,
@@ -62,7 +64,7 @@ export const ProxyItem = (props: Props) => {
           ({ palette: { mode, primary } }) => {
             const bgcolor = mode === 'light' ? '#ffffff' : '#24252f'
             const selectColor = mode === 'light' ? primary.main : primary.light
-            const showDelay = delayValue > 0
+            const showDelay = delayValue >= 0
 
             return {
               '&:hover .the-check': { display: !showDelay ? 'block' : 'none' },
@@ -143,7 +145,7 @@ export const ProxyItem = (props: Props) => {
             </Widget>
           )}
 
-          {delayValue > 0 && (
+          {delayValue >= 0 && (
             // 显示延迟
             <Widget
               className="the-delay"
@@ -155,16 +157,19 @@ export const ProxyItem = (props: Props) => {
               }}
               sx={({ palette }) => ({
                 color: delayManager.formatDelayColor(delayValue, timeout),
+                whiteSpace: 'nowrap',
+                fontVariantNumeric: 'tabular-nums',
+                textTransform: 'none',
                 ...(!proxy.provider
                   ? { ':hover': { bgcolor: alpha(palette.primary.main, 0.15) } }
                   : {}),
               })}
             >
-              {delayManager.formatDelay(delayValue, timeout)}
+              {formatDelay(delayValue, timeout, proxy)}
             </Widget>
           )}
 
-          {delayValue !== -2 && delayValue <= 0 && selected && (
+          {delayValue !== -2 && delayValue < 0 && selected && (
             // 展示已选择的 icon
             <CheckCircleOutlineRounded
               className="the-icon"

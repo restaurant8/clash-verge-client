@@ -1,5 +1,7 @@
 import dayjs from 'dayjs'
 
+import type { XboardRecord } from './types'
+
 export const formatBytes = (value: unknown) => {
   const bytes = Number(value ?? 0)
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
@@ -22,12 +24,38 @@ export const formatDateTime = (value: unknown) => {
 export const formatCurrency = (value: unknown, currency = 'CNY') => {
   const amount = Number(value ?? 0)
   if (!Number.isFinite(amount)) return '-'
-  const normalized = amount > 1000 ? amount / 100 : amount
+  // The account, plan and order endpoints all use minor currency units.
+  const normalized = amount / 100
   return new Intl.NumberFormat('zh-CN', {
     style: 'currency',
     currency,
     maximumFractionDigits: 2,
   }).format(normalized)
+}
+
+export const planName = (order: XboardRecord) =>
+  String(order.plan?.name ?? order.plan_name ?? '套餐订单')
+export const currencyOf = (order: XboardRecord) =>
+  order.currency ?? order.plan?.currency ?? 'CNY'
+export const orderAmount = (order: XboardRecord) => {
+  const amount = order.total_amount ?? order.amount ?? order.price
+  return amount == null ? '—' : formatCurrency(amount, currencyOf(order))
+}
+export const periodText = (order: XboardRecord) => {
+  const period = String(order.period ?? '').replace(/_price$/, '')
+  const key = period === 'reset_traffic' ? 'reset' : period.replace(/ly$/, '')
+  return (
+    {
+      month: '月付',
+      quarter: '季付',
+      half_year: '半年',
+      year: '年付',
+      two_year: '两年',
+      three_year: '三年',
+      onetime: '一次性',
+      reset: '重置流量',
+    } as Record<string, string>
+  )[key]
 }
 
 export const orderStatusText = (status: unknown) => {

@@ -1,19 +1,88 @@
 import type { XboardOrderCheckoutResult, XboardRecord } from './types'
 
-export const getTradeNo = (order: unknown) => {
-  if (typeof order === 'string' || typeof order === 'number') {
-    return String(order)
-  }
+export const getTradeNo = (order: unknown): string => {
+  const record = order as XboardRecord | undefined
+  const value =
+    record?.trade_no ??
+    record?.tradeNo ??
+    record?.data?.trade_no ??
+    record?.data?.tradeNo ??
+    record?.data ??
+    order
+  if (typeof value === 'number')
+    return Number.isSafeInteger(value) && value > 0 ? String(value) : ''
+  if (typeof value !== 'string') return ''
+  const id = value.trim()
+  if (/^(0+|true|false|null|undefined|success|ok|fail|error)$/i.test(id))
+    return ''
+  return /^[a-z0-9][a-z0-9_.-]*$/i.test(id) ? id : ''
+}
 
-  const record =
-    order && typeof order === 'object' ? (order as XboardRecord) : {}
-  return String(
-    record.trade_no ??
-      record.tradeNo ??
-      record.data?.trade_no ??
-      record.data?.tradeNo ??
-      '',
+// Only a clear response from the order service establishes rejection. A
+// timeout, an HTML gateway page or a malformed receipt needs a read-back.
+export class OrderRejectedError extends Error {
+  get pending() {
+    return /未支付|待支付|未付款|待付款|未完成的订单|未结清|unpaid|pending order/i.test(
+      this.message,
+    )
+  }
+}
+
+export function orderRejection(payload: unknown, httpStatus = 200) {
+  if (!payload || typeof payload !== 'object') return
+  const record = payload as XboardRecord
+  const fields =
+    record.errors && typeof record.errors === 'object'
+      ? Object.values(record.errors).flat()
+      : []
+  const reason = [...fields, record.message, record.msg, record.error]
+    .find((text): text is string => typeof text === 'string' && !!text.trim())
+    ?.trim()
+  const rejected =
+    ['fail', 'failed', 'error', 'false'].includes(
+      String(record.status).toLowerCase(),
+    ) ||
+    record.success === false ||
+    [400, 409, 422, 429].includes(httpStatus) ||
+    [400, 409, 422, 429].includes(Number(record.code)) ||
+    ((httpStatus === 500 || Number(record.code) === 500) &&
+      /套餐|订单|支付|付款|优惠|周期|库存|售罄|续费|流量|余额|unpaid|pending order/i.test(
+        reason ?? '',
+      ))
+  if (!rejected) return
+  if (httpStatus === 429)
+    return new OrderRejectedError('操作太频繁，请稍后再试。')
+  if (reason && /unpaid|pending order/i.test(reason))
+    return new OrderRejectedError('你还有待支付的订单。')
+  const safe =
+    reason &&
+    reason.length <= 120 &&
+    /[\u4e00-\u9fff]/.test(reason) &&
+    !/[<>]|https?:|SQLSTATE|Bearer\s|token[=:]/i.test(reason)
+  return new OrderRejectedError(
+    safe ? reason : '暂时无法创建订单，请核对套餐和付费周期。',
   )
+}
+
+export function orderReviewMessage(
+  orders: XboardRecord[] | undefined,
+  pendingReported = false,
+) {
+  if (!orders)
+    return '暂时查不到订单记录，请稍后在「我的订单」里刷新，先别重复下单。'
+  if (
+    orders.some(
+      (order) => orderPhase(order.status ?? order.order_status) === 'payable',
+    )
+  )
+    return '你还有待支付的订单。请先核对套餐和金额，再决定是否继续支付。'
+  if (
+    orders.some((order) => String(order.status ?? order.order_status) === '1')
+  )
+    return '有订单正在开通，请到「我的订单」查看进度，先别重复付款。'
+  if (pendingReported)
+    return '网站提示有未支付的订单，订单列表里暂时没找到。请刷新订单，仍找不到可联系在线客服。'
+  return '暂未查到待支付的订单。请稍后刷新「我的订单」，确认后再下单。'
 }
 
 export const getPaymentId = (payment: unknown) => {
@@ -59,7 +128,7 @@ export const getUsablePayments = (payments: XboardRecord[]) =>
       payment.is_enabled ??
       payment.available
 
-    return getPaymentId(payment) && enabled !== false && enabled !== 0
+    return getPaymentId(payment) && ![false, 0, '0', 'false'].includes(enabled)
   })
 
 export const findPaymentById = (payments: XboardRecord[], id: string) =>
@@ -72,8 +141,14 @@ const isWebUrl = (value: unknown) =>
   typeof value === 'string' && /^https?:\/\//i.test(value)
 
 export const getCheckoutUrl = (
-  checkout: XboardOrderCheckoutResult | XboardRecord | null | undefined,
+  checkout:
+    | XboardOrderCheckoutResult
+    | XboardRecord
+    | string
+    | null
+    | undefined,
 ) => {
+  if (typeof checkout === 'string') return isWebUrl(checkout) ? checkout : ''
   const record =
     checkout && typeof checkout === 'object' ? (checkout as XboardRecord) : {}
   const data = record.data
@@ -95,19 +170,77 @@ export const getCheckoutUrl = (
   return ''
 }
 
-export const isCheckoutCompleted = (
-  checkout: XboardOrderCheckoutResult | XboardRecord | null | undefined,
-) => {
-  const record =
-    checkout && typeof checkout === 'object' ? (checkout as XboardRecord) : {}
+export function orderPhase(value: unknown) {
+  switch (String(value ?? '').toLowerCase()) {
+    case '3':
+      return 'complete'
+    case '2':
+    case '4':
+    case 'cancelled':
+    case 'canceled':
+      return 'closed'
+    case '0':
+    case 'pending':
+    case 'unpaid':
+      return 'payable'
+    default:
+      return 'unconfirmed'
+  }
+}
 
-  return (
-    record.type === -1 ||
-    record.type === 2 ||
-    record.data === true ||
-    record.status === 3 ||
-    record.status === 'paid'
+// Some endpoints wrap status in data. Never use a boolean checkout receipt or
+// a status for another trade as permission to pay or cancel this one.
+export function checkedOrderStatus(result: unknown, tradeNo: string) {
+  const record = result as XboardRecord | undefined
+  for (const item of [record, record?.data]) {
+    if (item && typeof item === 'object') {
+      if (
+        (item.trade_no != null || item.tradeNo != null) &&
+        getTradeNo(item) !== tradeNo
+      )
+        return ''
+    }
+  }
+  const status =
+    record?.data?.status ??
+    record?.data?.order_status ??
+    record?.order_status ??
+    record?.status ??
+    record?.data ??
+    result
+  if (typeof status !== 'string' && typeof status !== 'number') return ''
+  return String(status).toLowerCase()
+}
+
+export const orderStatus = (order: XboardRecord) =>
+  String(order.status ?? order.order_status ?? '').toLowerCase()
+
+export const isOpenOrder = (order: XboardRecord) =>
+  orderPhase(orderStatus(order)) === 'payable' || orderStatus(order) === '1'
+
+// The list may arrive later than either the receipt or the status check.
+// Enrich the exact order only and don't turn a paid or closed order back into
+// a payable one when an older read wins the network race.
+export function trackedOrder(
+  receipt: XboardRecord | undefined,
+  orders: XboardRecord[] | undefined,
+) {
+  if (!receipt || !getTradeNo(receipt)) return
+  const listed = orders?.find(
+    (item) => getTradeNo(item) === getTradeNo(receipt),
   )
+  if (!listed) return receipt
+  const keepStatus =
+    !isOpenOrder(receipt) ||
+    (orderStatus(receipt) === '1' &&
+      orderPhase(orderStatus(listed)) === 'payable')
+  return {
+    ...receipt,
+    ...listed,
+    status: keepStatus
+      ? orderStatus(receipt)
+      : orderStatus(listed) || orderStatus(receipt),
+  }
 }
 
 export const getCheckoutMessage = (

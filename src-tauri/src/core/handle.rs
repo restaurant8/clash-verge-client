@@ -44,6 +44,14 @@ impl Handle {
         Self::send_event(FrontendEvent::RefreshVerge);
     }
 
+    pub fn request_tun_setup(action: &'static str) {
+        Self::send_event(FrontendEvent::RequestTunSetup(action));
+    }
+
+    pub fn refresh_proxy_config() {
+        Self::send_event(FrontendEvent::RefreshProxyConfig);
+    }
+
     pub fn refresh_profiles() {
         Self::send_event(FrontendEvent::RefreshProfiles);
     }

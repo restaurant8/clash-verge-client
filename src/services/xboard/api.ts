@@ -8,6 +8,8 @@ import {
   markApiCdnFailure,
 } from './api-domain-health'
 import { xboardFetch } from './http'
+import { OrderRejectedError, orderRejection } from './order'
+import { readProfileText } from './profile-text'
 import type { XboardAuthPayload, XboardOrderCheckoutResult } from './types'
 
 interface RequestOptions {
@@ -229,7 +231,10 @@ export class XboardApiClient {
 
   private async request<T>(path: string, options: RequestOptions = {}) {
     const method = options.method ?? 'GET'
-    const canFailover = options.failover ?? method === 'GET'
+    const orderWrite =
+      method === 'POST' && path.startsWith('/api/v1/user/order/')
+    const savingOrder = path === '/api/v1/user/order/save'
+    const canFailover = !orderWrite && (options.failover ?? method === 'GET')
     const headers: Record<string, string> = {
       Accept: options.rawText
         ? 'text/yaml, text/plain, */*'
@@ -264,14 +269,29 @@ export class XboardApiClient {
       try {
         const response = await xboardFetch(url, {
           method,
-          connectTimeout: isCdnApiRequest
-            ? XBOARD_API_CDN_TIMEOUT_MS
-            : XBOARD_API_ORIGIN_TIMEOUT_MS,
+          connectTimeout:
+            isCdnApiRequest && !orderWrite
+              ? XBOARD_API_CDN_TIMEOUT_MS
+              : XBOARD_API_ORIGIN_TIMEOUT_MS,
           signal,
           headers,
           body: options.body == null ? undefined : JSON.stringify(options.body),
         })
-        const text = await response.text()
+        const text = options.rawText
+          ? await readProfileText(response)
+          : await response.text()
+
+        if (
+          savingOrder &&
+          !response.ok &&
+          ![401, 403].includes(response.status)
+        ) {
+          const rejection = orderRejection(
+            parseJsonMaybe(text),
+            response.status,
+          )
+          if (rejection) throw rejection
+        }
 
         if (
           !response.ok &&
@@ -294,6 +314,7 @@ export class XboardApiClient {
         if (isCdnApiRequest) clearApiCdnFailure(baseUrl)
         return { baseUrl, response, text }
       } catch (error) {
+        if (error instanceof OrderRejectedError) throw error
         if (isCdnApiRequest && !signal?.aborted) {
           markApiCdnFailure(baseUrl)
         }
@@ -332,7 +353,12 @@ export class XboardApiClient {
         }
       }
     } else {
-      const baseUrl = tiers[0]?.[0] || this.webBaseUrl
+      // Single submission to a working configured endpoint. Never race or
+      // resend an order creation, payment or cancellation on another server.
+      const baseUrl =
+        orderWrite && tiers.some((tier) => tier.includes(this.activeApiBaseUrl))
+          ? this.activeApiBaseUrl
+          : tiers[0]?.[0] || this.webBaseUrl
       try {
         attemptResult = await attempt(baseUrl)
       } catch (error) {
@@ -388,6 +414,10 @@ export class XboardApiClient {
       }
     }
 
+    if (savingOrder) {
+      const rejection = orderRejection(payload, response.status)
+      if (rejection) throw rejection
+    }
     const result = unwrapResult(payload)
     return (options.includeMessage ? result : result.data) as T
   }

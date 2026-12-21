@@ -46,6 +46,10 @@ export const XboardUpdateDialog = () => {
       void (async () => {
         try {
           const next = await refreshRemoteConfig(true)
+          if (next.degraded || next.error) {
+            showNotice.error('更新服务暂时不可用，请稍后再试')
+            return
+          }
           const found = resolveClientUpdate(next.remoteConfig, currentVersion)
           if (found) {
             localStorage.removeItem(SKIP_KEY)
@@ -77,8 +81,8 @@ export const XboardUpdateDialog = () => {
   // macOS 可能提供两个架构的下载（Apple 芯片 / Intel）；此时让用户自行选择。
   const multiArch = update.downloads.length > 1
 
-  const handleDownload = (url: string) => {
-    if (url) void openWebUrl(url)
+  const handleDownload = async (url: string) => {
+    if (!url || !(await openWebUrl(url))) return
     // Keep the dialog up on force updates so the user can't bypass it.
     if (!update.forceUpdate) setDismissedVersion(update.latestVersion)
   }

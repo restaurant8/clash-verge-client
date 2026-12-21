@@ -72,8 +72,11 @@ pub fn get_app_dir() -> CmdResult<String> {
 
 /// 获取当前自启动状态
 #[tauri::command]
-pub fn get_auto_launch_status() -> CmdResult<bool> {
-    autostart::get_launch_status().stringify_err()
+pub async fn get_auto_launch_status() -> CmdResult<bool> {
+    tokio::task::spawn_blocking(autostart::get_launch_status)
+        .await
+        .stringify_err()?
+        .stringify_err()
 }
 
 /// 下载图标缓存

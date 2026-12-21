@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useReducer, useRef } from 'react'
 
 import { useVerge } from '@/hooks/use-verge'
-import delayManager from '@/services/delay'
+import { useDelayDisplay } from '@/providers/delay-display-context'
+import delayManager, { type DelaySorter } from '@/services/delay'
 import { compileStringMatcher } from '@/utils/search-matcher'
 
 // default | delay | alphabet
@@ -21,7 +22,8 @@ export default function useFilterSort(
   searchState?: ProxySearchState,
 ) {
   const { verge } = useVerge()
-  const [_, bumpRefresh] = useReducer((count: number) => count + 1, 0)
+  const { sortByDelay } = useDelayDisplay()
+  const [revision, bumpRefresh] = useReducer((count: number) => count + 1, 0)
   const lastInputRef = useRef<{ text: string; sort: ProxySortType } | null>(
     null,
   )
@@ -45,20 +47,25 @@ export default function useFilterSort(
   }, [groupName])
 
   const compute = useMemo(() => {
-    const fp = filterProxies(proxies, groupName, filterText, searchState)
-    const sp = sortProxies(
-      fp,
+    // Measurements can change in the cache without replacing the proxy list.
+    void revision
+    return filterSort(
+      proxies,
       groupName,
+      filterText,
       sortType,
+      sortByDelay,
       verge?.default_latency_timeout,
+      searchState,
     )
-    return sp
   }, [
     proxies,
     groupName,
     filterText,
     sortType,
     searchState,
+    sortByDelay,
+    revision,
     verge?.default_latency_timeout,
   ])
 
@@ -101,12 +108,12 @@ export function filterSort(
   groupName: string,
   filterText: string,
   sortType: ProxySortType,
+  sortByDelay: DelaySorter,
   latencyTimeout?: number,
   searchState?: ProxySearchState,
 ) {
   const fp = filterProxies(proxies, groupName, filterText, searchState)
-  const sp = sortProxies(fp, groupName, sortType, latencyTimeout)
-  return sp
+  return sortProxies(fp, groupName, sortType, sortByDelay, latencyTimeout)
 }
 
 /**
@@ -196,43 +203,19 @@ function sortProxies(
   proxies: IProxyItem[],
   groupName: string,
   sortType: ProxySortType,
+  sortByDelay: DelaySorter,
   latencyTimeout?: number,
 ) {
   if (!proxies) return []
   if (sortType === 0) return proxies
 
-  const list = proxies.slice()
-  const effectiveTimeout =
-    typeof latencyTimeout === 'number' && latencyTimeout > 0
-      ? latencyTimeout
-      : 10000
-
   if (sortType === 1) {
-    const categorizeDelay = (delay: number): [number, number] => {
-      if (!Number.isFinite(delay)) return [3, Number.MAX_SAFE_INTEGER]
-      if (delay > 1e5) return [4, delay]
-      if (delay === 0 || (delay >= effectiveTimeout && delay <= 1e5)) {
-        return [3, delay || effectiveTimeout]
-      }
-      if (delay < 0) {
-        // sentinel delays (-1, -2, etc.) should always sort after real measurements
-        return [5, Number.MAX_SAFE_INTEGER]
-      }
-      return [0, delay]
-    }
-
-    list.sort((a, b) => {
-      const ad = delayManager.getDelayFix(a, groupName)
-      const bd = delayManager.getDelayFix(b, groupName)
-      const [ar, av] = categorizeDelay(ad)
-      const [br, bv] = categorizeDelay(bd)
-
-      if (ar !== br) return ar - br
-      return av - bv
-    })
-  } else {
-    list.sort((a, b) => a.name.localeCompare(b.name))
+    return sortByDelay(
+      proxies,
+      latencyTimeout || 10000,
+      (item) => delayManager.getDelayFix(item, groupName),
+      (item) => item,
+    )
   }
-
-  return list
+  return proxies.slice().sort((a, b) => a.name.localeCompare(b.name))
 }

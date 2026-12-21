@@ -185,26 +185,36 @@ impl SilentUpdater {
         };
 
         // Need a fresh Update object from the server to call install().
-        // This is a lightweight HTTP request (< 1s), not a re-download.
+        // Preserve the pending update if offline, without stalling the next launch.
         let update = match app_handle.updater() {
-            Ok(updater) => match updater.check().await {
-                Ok(Some(u)) => u,
-                Ok(None) => {
-                    logging!(
-                        info,
-                        Type::System,
-                        "No update available from server, cache may be stale, cleaning up"
-                    );
-                    Self::delete_cache();
-                    return false;
-                }
-                Err(e) => {
+            Ok(updater) => match tokio::time::timeout(std::time::Duration::from_secs(4), updater.check()).await {
+                Ok(result) => match result {
+                    Ok(Some(u)) => u,
+                    Ok(None) => {
+                        logging!(
+                            info,
+                            Type::System,
+                            "No update available from server, cache may be stale, cleaning up"
+                        );
+                        Self::delete_cache();
+                        return false;
+                    }
+                    Err(e) => {
+                        logging!(
+                            warn,
+                            Type::System,
+                            "Failed to check for update at startup: {e}, will retry next launch"
+                        );
+                        return false; // Keep cache for next attempt
+                    }
+                },
+                Err(_) => {
                     logging!(
                         warn,
                         Type::System,
-                        "Failed to check for update at startup: {e}, will retry next launch"
+                        "Startup update check timed out, keeping cached update"
                     );
-                    return false; // Keep cache for next attempt
+                    return false;
                 }
             },
             Err(e) => {
@@ -424,7 +434,7 @@ impl SilentUpdater {
         logging!(info, Type::System, "Silent updater: checking for updates...");
 
         let updater = app_handle.updater()?;
-        let update = match updater.check().await {
+        let update = match tokio::time::timeout(std::time::Duration::from_secs(20), updater.check()).await? {
             Ok(Some(update)) => update,
             Ok(None) => {
                 logging!(info, Type::System, "Silent updater: no update available");
@@ -455,8 +465,9 @@ impl SilentUpdater {
         }
 
         logging!(info, Type::System, "Silent updater: downloading v{version}...");
-        let bytes = update
-            .download(
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            update.download(
                 |chunk_len, content_len| {
                     logging!(
                         debug,
@@ -467,8 +478,9 @@ impl SilentUpdater {
                 || {
                     logging!(info, Type::System, "Silent updater: download complete");
                 },
-            )
-            .await?;
+            ),
+        )
+        .await??;
 
         if let Err(e) = Self::write_cache(&bytes, &version) {
             logging!(warn, Type::System, "Silent updater: failed to write cache: {e}");

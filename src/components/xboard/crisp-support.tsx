@@ -1,89 +1,107 @@
-import { useEffect, useMemo } from 'react'
+import { useEffect, useEffectEvent, useRef } from 'react'
 
 import { useXboard } from '@/providers/xboard-context'
+import { showNotice } from '@/services/notice-service'
+import {
+  type Crisp,
+  OPEN_CHAT,
+  createSupportChat,
+  supportProfile,
+  supportSite,
+} from '@/services/xboard/support'
 import getSystem from '@/utils/get-system'
 
 declare global {
   interface Window {
-    $crisp?: Array<unknown>
+    $crisp?: Crisp
     CRISP_WEBSITE_ID?: string
   }
 }
 
-const CRISP_SCRIPT_ID = 'muacloud-crisp-chat'
-
-const normalizeCrispId = (value: unknown) => String(value ?? '').trim()
-
-const cleanText = (value: unknown, fallback: string) => {
-  const text = String(value ?? '').trim()
-  if (!text || /x\s*board|xborad/i.test(text)) return fallback
-  return text
-}
-
-const pushCrisp = (command: unknown[]) => {
-  window.$crisp = window.$crisp ?? []
-  window.$crisp.push(command)
-}
-
+const SCRIPT_ID = 'muacloud-crisp-chat'
 export const CrispSupport = () => {
-  const { remote, session } = useXboard()
+  const { remote, session, userInfo, subscribeInfo, client, refreshing } =
+    useXboard()
+  const site = supportSite(remote)
+  const brand = remote.remoteConfig.APP_NAME?.trim()
+  const appName = brand && !/x\s*board|xborad/i.test(brand) ? brand : 'MuaCloud'
+  const system = getSystem()
+  const chatRef = useRef<ReturnType<typeof createSupportChat> | null>(null)
+  const revisionRef = useRef(0)
+  const lastUpdateRef = useRef(0)
 
-  const crispId = useMemo(
-    () =>
-      normalizeCrispId(
-        remote.remoteConfig.crisp_id ??
-          remote.bootstrap?.remote_config?.crisp_id ??
-          remote.bootstrap?.support?.crisp_id,
-      ),
-    [
-      remote.bootstrap?.remote_config?.crisp_id,
-      remote.bootstrap?.support?.crisp_id,
-      remote.remoteConfig.crisp_id,
-    ],
-  )
-  const appName = useMemo(
-    () => cleanText(remote.remoteConfig.APP_NAME, 'MuaCloud'),
-    [remote.remoteConfig.APP_NAME],
-  )
+  // When a conversation begins after a long idle, refresh only the two account
+  // reads. Chat must not download a new profile or interrupt a connection.
+  const refreshDetails = useEffectEvent(async () => {
+    if (!session || refreshing || Date.now() - lastUpdateRef.current < 60000)
+      return
+    const chat = chatRef.current
+    if (!chat) return
+    const revision = ++revisionRef.current
+    const [user, subscription] = await Promise.all([
+      client.userInfo(session.authData),
+      client.getSubscribe(session.authData),
+    ])
+    if (revision !== revisionRef.current || chatRef.current !== chat) return
+    chat.update(
+      supportProfile(session.email, user, subscription, appName, system),
+    )
+    lastUpdateRef.current = Date.now()
+  })
 
   useEffect(() => {
-    if (!crispId) {
-      window.$crisp?.push?.(['do', 'chat:hide'])
-      return
-    }
-
-    window.CRISP_WEBSITE_ID = crispId
-    pushCrisp(['do', 'chat:show'])
-
-    if (session?.email) {
-      pushCrisp(['set', 'user:email', [session.email]])
-      pushCrisp(['set', 'user:nickname', [session.email]])
-    }
-
-    const systemName = getSystem()
-    const clientType = `${systemName}_client`
-    pushCrisp([
-      'set',
-      'session:data',
-      [
-        [
-          ['email', session?.email ?? ''],
-          ['client_name', appName],
-          ['client_type', clientType],
-          ['auth_state', session ? 'signed_in' : 'guest'],
-          ['system_type', systemName],
-        ],
-      ],
-    ])
-
-    if (!document.getElementById(CRISP_SCRIPT_ID)) {
+    if (!site) return
+    // The widget has one site per page. Never send an account to a previous site.
+    if (window.CRISP_WEBSITE_ID && window.CRISP_WEBSITE_ID !== site) return
+    window.CRISP_WEBSITE_ID = site
+    const chat = createSupportChat(
+      () => (window.$crisp ??= []),
+      () => {
+        void refreshDetails().catch(() => {})
+      },
+    )
+    chatRef.current = chat
+    const stop = chat.listen()
+    const loadScript = () => {
+      if (document.getElementById(SCRIPT_ID)) return
       const script = document.createElement('script')
-      script.id = CRISP_SCRIPT_ID
+      script.id = SCRIPT_ID
       script.src = 'https://client.crisp.chat/l.js'
       script.async = true
+      script.onerror = () => {
+        script.remove()
+      }
       document.head.appendChild(script)
     }
-  }, [appName, crispId, session])
+    const open = () => {
+      if (!document.getElementById(SCRIPT_ID)) {
+        showNotice.info('正在重新连接在线客服，如仍无法打开请提交工单')
+        loadScript()
+      }
+      chat.open()
+    }
+    window.addEventListener(OPEN_CHAT, open)
+    loadScript()
+    return () => {
+      chatRef.current = null
+      window.removeEventListener(OPEN_CHAT, open)
+      stop()
+    }
+  }, [site])
 
+  useEffect(() => {
+    if (!site || window.CRISP_WEBSITE_ID !== site) return
+    revisionRef.current++
+    lastUpdateRef.current = userInfo && subscribeInfo ? Date.now() : 0
+    chatRef.current?.update(
+      supportProfile(
+        session?.email,
+        session ? userInfo : undefined,
+        session ? subscribeInfo : undefined,
+        appName,
+        system,
+      ),
+    )
+  }, [appName, site, session, userInfo, subscribeInfo, system])
   return null
 }

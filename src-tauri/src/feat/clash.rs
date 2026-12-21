@@ -98,6 +98,19 @@ pub async fn change_clash_mode(mode: String) -> Result<(), String> {
         return Err(err.to_string().into());
     }
 
+    if mode.as_str() == "global" {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            crate::config::profiles::leave_default_global_exit(),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => logging!(warn, Type::Core, "Unable to select a default GLOBAL exit: {err}"),
+            Err(_) => logging!(warn, Type::Core, "Timed out while checking the GLOBAL exit"),
+        }
+    }
+
     // 更新订阅
     let clash = Config::clash().await;
     clash.edit_draft(|d| d.patch_config(&mapping));

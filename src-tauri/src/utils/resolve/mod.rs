@@ -21,6 +21,7 @@ use crate::{
 use clash_verge_logging::{Type, logging, logging_error};
 use clash_verge_signal;
 
+#[cfg(target_os = "macos")]
 pub mod dns;
 pub mod scheme;
 pub mod window;
@@ -190,13 +191,21 @@ pub(super) async fn init_verge_config_before_window() -> bool {
 
 pub(super) async fn init_service_manager() {
     clash_verge_service_ipc::set_config(Some(ServiceManager::config())).await;
-    if is_service_ipc_path_exists() && SERVICE_MANAGER.init().await.is_ok() {
+    if is_service_ipc_path_exists()
+        && matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), SERVICE_MANAGER.init()).await,
+            Ok(Ok(()))
+        )
+    {
         logging_error!(Type::Setup, SERVICE_MANAGER.refresh().await);
     }
 }
 
 pub(super) async fn init_core_manager() {
-    logging_error!(Type::Setup, CoreManager::global().init().await);
+    match CoreManager::global().init().await {
+        Ok(()) => logging_error!(Type::Setup, crate::config::profiles::activate_selected_nodes()),
+        Err(err) => logging!(error, Type::Setup, "Core startup failed: {err}"),
+    }
 }
 
 pub(super) async fn init_system_proxy() {

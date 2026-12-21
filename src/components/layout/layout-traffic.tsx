@@ -63,13 +63,26 @@ export const LayoutTraffic = () => {
   const iconStyle: Pick<SvgIconProps, 'sx'> = {
     sx: { mr: '8px', fontSize: 16 },
   }
+  const labelStyle = {
+    fontSize: 12,
+    color: 'text.secondary',
+    whiteSpace: 'nowrap',
+  }
   const valStyle: Pick<TypographyProps, 'component' | 'sx'> = {
     component: 'span',
-    sx: { flex: '1 1 56px', userSelect: 'none', textAlign: 'center' },
+    sx: {
+      flex: '1 1 56px',
+      userSelect: 'none',
+      textAlign: 'right',
+      pr: 0.75,
+      fontSize: 13,
+      fontWeight: 600,
+      fontVariantNumeric: 'tabular-nums',
+    },
   }
   const unitStyle: Pick<TypographyProps, 'component' | 'color' | 'sx'> = {
     component: 'span',
-    color: 'grey.500',
+    color: 'text.secondary',
     sx: {
       flex: '0 1 27px',
       userSelect: 'none',
@@ -83,7 +96,7 @@ export const LayoutTraffic = () => {
       <Box sx={{ position: 'relative' }}>
         {trafficGraph && pageVisible && (
           <div
-            style={{ width: '100%', height: 60, marginBottom: 6 }}
+            style={{ width: '100%', height: 45, marginBottom: 6 }}
             onClick={trafficRef.current?.toggleStyle}
           >
             <TrafficGraph ref={trafficRef} />
@@ -103,6 +116,7 @@ export const LayoutTraffic = () => {
               {...iconStyle}
               color={(traffic?.up || 0) > 0 ? 'secondary' : 'disabled'}
             />
+            <Typography sx={labelStyle}>上传</Typography>
             <Typography {...valStyle} color="secondary">
               {up}
             </Typography>
@@ -121,6 +135,7 @@ export const LayoutTraffic = () => {
               {...iconStyle}
               color={(traffic?.down || 0) > 0 ? 'primary' : 'disabled'}
             />
+            <Typography sx={labelStyle}>下载</Typography>
             <Typography {...valStyle} color="primary">
               {down}
             </Typography>
@@ -142,6 +157,7 @@ export const LayoutTraffic = () => {
               }}
             >
               <MemoryRounded {...iconStyle} />
+              <Typography sx={labelStyle}>内存</Typography>
               <Typography {...valStyle}>{inuse}</Typography>
               <Typography {...unitStyle}>{inuseUnit}</Typography>
             </Box>

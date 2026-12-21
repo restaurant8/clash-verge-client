@@ -113,7 +113,7 @@ impl Default for Sysopt {
 }
 
 #[cfg(target_os = "windows")]
-static DEFAULT_BYPASS: &str = "localhost;127.*;192.168.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;<local>";
+static DEFAULT_BYPASS: &str = "localhost;127.*;192.168.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;*.local;<local>";
 #[cfg(target_os = "linux")]
 static DEFAULT_BYPASS: &str = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,::1";
 #[cfg(target_os = "macos")]
@@ -128,7 +128,8 @@ async fn get_bypass() -> String {
     if custom_bypass.is_empty() {
         DEFAULT_BYPASS.into()
     } else if use_default {
-        format!("{DEFAULT_BYPASS},{custom_bypass}").into()
+        let separator = if cfg!(windows) { ";" } else { "," };
+        format!("{DEFAULT_BYPASS}{separator}{custom_bypass}").into()
     } else {
         custom_bypass.into()
     }
@@ -249,10 +250,20 @@ impl Sysopt {
                 return disable_owned_proxies(sys, auto);
             }
             for step in apply_steps {
-                match step {
-                    ProxyApplyStep::Autoproxy => auto.set_auto_proxy()?,
-                    ProxyApplyStep::Sysproxy => sys.set_system_proxy()?,
+                let apply = || -> Result<()> {
+                    match step {
+                        ProxyApplyStep::Autoproxy => auto.set_auto_proxy()?,
+                        ProxyApplyStep::Sysproxy => sys.set_system_proxy()?,
+                    }
+                    Ok(())
+                };
+                #[cfg(windows)]
+                if apply().is_err() {
+                    std::thread::sleep(Duration::from_millis(120));
+                    apply()?;
                 }
+                #[cfg(not(windows))]
+                apply()?;
             }
             Ok(())
         })

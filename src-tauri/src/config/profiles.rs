@@ -739,6 +739,75 @@ fn reconcile_selected_nodes(
     plan
 }
 
+// A saved choice always wins, including an explicit DIRECT or REJECT.
+fn default_global_target<'a>(snapshot: &'a Proxies, selected: &[PrfSelected]) -> Option<&'a str> {
+    if selected
+        .iter()
+        .any(|s| s.name.as_deref() == Some("GLOBAL") && s.now.is_some())
+    {
+        return None;
+    }
+    let global = snapshot.proxies.get("GLOBAL")?;
+    if !matches!(global.now.as_deref(), Some("DIRECT" | "REJECT")) {
+        return None;
+    }
+    let mut first_node = None;
+    for member in global.all.as_deref()? {
+        let name = member.as_str();
+        if matches!(name, "GLOBAL" | "DIRECT" | "REJECT" | "PASS" | "REJECT-DROP") {
+            continue;
+        }
+        if let Some(proxy) = snapshot.proxies.get(name) {
+            if proxy.hidden == Some(true) {
+                continue;
+            }
+            if matches!(
+                proxy.proxy_type,
+                ProxyType::Selector | ProxyType::Fallback | ProxyType::URLTest | ProxyType::LoadBalance
+            ) {
+                if proxy.all.as_ref().is_some_and(|nodes| !nodes.is_empty()) {
+                    return Some(name);
+                }
+                continue;
+            }
+        }
+        first_node.get_or_insert(name);
+    }
+    first_node
+}
+
+async fn is_global_mode() -> bool {
+    Config::clash().await.data_arc().get_mode().as_deref() == Some("global")
+}
+
+pub(crate) async fn leave_default_global_exit() -> Result<()> {
+    let generation = ACTIVATE_SELECTED_GENERATION.load(Ordering::Acquire);
+    let profiles = Config::profiles().await.latest_arc();
+    let Some(uid) = profiles.get_current() else {
+        return Ok(());
+    };
+    if profiles
+        .get_item(uid)?
+        .selected
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|s| s.name.as_deref() == Some("GLOBAL") && s.now.is_some())
+    {
+        return Ok(());
+    }
+    let snapshot = handle::Handle::mihomo().await.get_proxies().await?;
+    let current = Config::profiles().await.latest_arc();
+    if !is_activation_current(generation) || current.get_current() != Some(uid) {
+        return Ok(());
+    }
+    let selected = current.get_item(uid)?.selected.as_deref().unwrap_or_default();
+    if let Some(target) = default_global_target(&snapshot, selected) {
+        select_node_with_timeout(&"GLOBAL".into(), &target.into()).await?;
+    }
+    Ok(())
+}
+
 fn is_activation_current(generation: u64) -> bool {
     ACTIVATE_SELECTED_GENERATION.load(Ordering::Acquire) == generation
 }
@@ -835,7 +904,19 @@ async fn activate_selected_nodes_worker(
         return Ok(());
     }
 
-    let plan = reconcile_selected_nodes(&selected, previous_snapshot.as_ref(), &current_snapshot);
+    let current = Config::profiles().await.latest_arc();
+    if current.get_current() != Some(&profile_uid)
+        || current.get_item(&profile_uid)?.selected.as_deref().unwrap_or_default() != selected.as_slice()
+    {
+        return Ok(());
+    }
+    let mut plan = reconcile_selected_nodes(&selected, previous_snapshot.as_ref(), &current_snapshot);
+    if is_global_mode().await
+        && let Some(target) = default_global_target(&current_snapshot, &selected)
+    {
+        plan.activations.push(("GLOBAL".into(), target.into()));
+    }
+    let mut changed = false;
     logging!(debug, Type::Config, "selected nodes activation plan: {plan:?}");
 
     for (group_name, node) in &plan.activations {
@@ -843,11 +924,7 @@ async fn activate_selected_nodes_worker(
             return Ok(());
         }
         match select_node_with_timeout(group_name, node).await {
-            Ok(()) => logging!(
-                info,
-                Type::Config,
-                "Selected node for proxy: {group_name}, node: {node}"
-            ),
+            Ok(()) => changed = true,
             Err(err) => logging!(error, Type::Config, "{err:#}"),
         }
     }
@@ -862,8 +939,8 @@ async fn activate_selected_nodes_worker(
         persist_reconciled_selected(&profile_uid, &selected, plan.selected, generation).await?;
     }
 
-    if is_activation_current(generation) {
-        handle::Handle::refresh_clash();
+    if changed && is_activation_current(generation) {
+        handle::Handle::refresh_proxy_config();
     }
     Ok(())
 }
@@ -892,7 +969,7 @@ pub fn activate_selected_nodes() -> Result<()> {
                 .clone()
                 .unwrap_or_default();
 
-            if selected.is_empty() {
+            if selected.is_empty() && !is_global_mode().await {
                 return Ok(());
             }
             activate_selected_nodes_worker(current, selected, generation).await
@@ -916,6 +993,24 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use tauri_plugin_mihomo::models::Proxy;
+
+    #[test]
+    fn unpicked_global_prefers_a_visible_group_and_preserves_manual_choices() {
+        let mut p = proxies(vec![
+            ("GLOBAL", &["DIRECT", "REJECT", "Japan", "Main"], Some("DIRECT")),
+            ("Main", &["Japan"], Some("Japan")),
+        ]);
+        assert_eq!(default_global_target(&p, &[]), Some("Main"));
+        for manual in ["DIRECT", "REJECT", "Japan"] {
+            assert_eq!(default_global_target(&p, &[selected("GLOBAL", manual)]), None);
+        }
+        p.proxies.get_mut("Main").unwrap().hidden = Some(true);
+        assert_eq!(default_global_target(&p, &[]), Some("Japan"));
+        p.proxies.get_mut("GLOBAL").unwrap().now = Some("Japan".to_owned());
+        assert_eq!(default_global_target(&p, &[]), None);
+        let only_builtins = proxies(vec![("GLOBAL", &["DIRECT", "REJECT", "PASS"], Some("REJECT"))]);
+        assert_eq!(default_global_target(&only_builtins, &[]), None);
+    }
 
     fn selected(group: &str, node: &str) -> PrfSelected {
         PrfSelected {

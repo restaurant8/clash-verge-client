@@ -15,7 +15,10 @@ pub async fn get_sys_proxy() -> CmdResult<Mapping> {
     logging!(debug, Type::Network, "异步获取系统代理配置");
 
     Sysopt::global().wait_idle().await;
-    let sys_proxy = Sysproxy::get_system_proxy().stringify_err()?;
+    let sys_proxy = tokio::task::spawn_blocking(Sysproxy::get_system_proxy)
+        .await
+        .stringify_err()?
+        .stringify_err()?;
     let Sysproxy {
         ref host,
         ref bypass,
@@ -43,7 +46,10 @@ pub async fn get_sys_proxy() -> CmdResult<Mapping> {
 #[tauri::command]
 pub async fn get_auto_proxy() -> CmdResult<Mapping> {
     Sysopt::global().wait_idle().await;
-    let auto_proxy = Autoproxy::get_auto_proxy().stringify_err()?;
+    let auto_proxy = tokio::task::spawn_blocking(Autoproxy::get_auto_proxy)
+        .await
+        .stringify_err()?
+        .stringify_err()?;
     let Autoproxy { ref enable, ref url } = auto_proxy;
 
     let mut map = Mapping::new();
@@ -76,13 +82,13 @@ pub fn get_system_hostname() -> String {
 }
 
 /// 获取网络接口列表
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_network_interfaces() -> Vec<String> {
     tauri_plugin_clash_verge_sysinfo::list_network_interfaces()
 }
 
 /// 获取网络接口详细信息
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_network_interfaces_info() -> CmdResult<Vec<NetworkInterface>> {
     use network_interface::{NetworkInterface, NetworkInterfaceConfig as _};
 

@@ -6,11 +6,25 @@ import {
   SettingsRounded,
   WarningRounded,
 } from '@mui/icons-material'
-import { Box, Typography, alpha, useTheme } from '@mui/material'
+import {
+  Alert,
+  Box,
+  Button,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  LinearProgress,
+  Stack,
+  Typography,
+  alpha,
+  useTheme,
+} from '@mui/material'
 import { useLockFn } from 'ahooks'
 import type React from 'react'
-import { Suspense, lazy, useCallback, useRef, useState } from 'react'
+import { Suspense, lazy, useRef, useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useLocation, useNavigate } from 'react-router'
 
 import { type DialogRef, Switch, TooltipIcon } from '@/components/base'
 import { useServiceInstaller } from '@/hooks/use-service-installer'
@@ -18,7 +32,14 @@ import { useServiceUninstaller } from '@/hooks/use-service-uninstaller'
 import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useSystemState } from '@/hooks/use-system-state'
 import { useVerge } from '@/hooks/use-verge'
+import { installService, restartCore } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
+import {
+  prepareTun,
+  tunAction,
+  type TunAction,
+  type TunStep,
+} from '@/services/tun-setup'
 import { isTauriRuntime } from '@/utils/tauri'
 
 const SysproxyViewer = lazy(() =>
@@ -67,29 +88,12 @@ const SwitchRow = ({
   highlight,
 }: SwitchRowProps) => {
   const theme = useTheme()
-  const [checked, setChecked] = useState(active)
   const [pending, setPending] = useState(false)
-  const pendingRef = useRef(false)
-
-  if (pendingRef.current) {
-    if (active === checked) pendingRef.current = false
-  } else if (checked !== active) {
-    setChecked(active)
-  }
-
   const handleChange = (_: React.ChangeEvent, value: boolean) => {
-    pendingRef.current = true
     setPending(true)
-    setChecked(value)
     onToggle(value)
-      .catch((err: any) => {
-        setChecked(active)
-        onError?.(err)
-      })
-      .finally(() => {
-        pendingRef.current = false
-        setPending(false)
-      })
+      .catch((err) => onError?.(err))
+      .finally(() => setPending(false))
   }
 
   return (
@@ -144,8 +148,9 @@ const SwitchRow = ({
 
       <Switch
         edge="end"
+        slotProps={{ input: { 'aria-label': label } }}
         disabled={disabled || pending}
-        checked={checked}
+        checked={active}
         onChange={handleChange}
         sx={{ flex: '0 0 auto' }}
       />
@@ -160,7 +165,7 @@ const ProxyControlSwitches = ({
   noRightPadding = false,
 }: ProxySwitchProps) => {
   const { t } = useTranslation()
-  const { verge, mutateVerge, patchVerge } = useVerge()
+  const { verge, patchVerge } = useVerge()
   const { installServiceAndRestartCore } = useServiceInstaller()
   const { uninstallServiceAndRestartCore } = useServiceUninstaller()
   const { indicator: systemProxyIndicator, toggleSystemProxy } =
@@ -174,21 +179,90 @@ const ProxyControlSwitches = ({
 
   const { enable_tun_mode } = verge ?? {}
 
-  const showErrorNotice = useCallback(
-    (msg: string) => showNotice.error(msg),
-    [],
-  )
-
-  const handleTunToggle = async (value: boolean) => {
-    if (!isTunModeAvailable) {
-      const msgKey = 'settings.sections.proxyControl.tooltips.tunUnavailable'
-      showErrorNotice(msgKey)
-      throw new Error(t(msgKey))
+  const switchMode =
+    mode ??
+    (label === t('settings.sections.system.toggles.tunMode') ? 'tun' : 'system')
+  const isSystemProxyMode = switchMode === 'system'
+  const isTunMode = switchMode === 'tun'
+  const navigate = useNavigate()
+  const { state, pathname } = useLocation()
+  const routedPrompt: TunAction | undefined =
+    isTunMode &&
+    (state?.tunSetup === 'install' || state?.tunSetup === 'restart')
+      ? state.tunSetup
+      : undefined
+  const [localPrompt, setLocalPrompt] = useState<TunAction>()
+  const prompt = localPrompt ?? routedPrompt
+  const [phase, setPhase] = useState<TunStep>()
+  const [failure, setFailure] = useState('')
+  const setPrompt = (action?: TunAction) => {
+    setLocalPrompt(action)
+    setFailure('')
+    if (!action && routedPrompt)
+      navigate(pathname, { replace: true, state: null })
+  }
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
     }
-    mutateVerge({ ...verge, enable_tun_mode: value }, false)
+  }, [])
+  const check = async () => {
+    const status = await mutateSystemState({
+      cancelRefetch: true,
+      throwOnError: true,
+    })
+    if (!status.data) throw new Error('无法读取服务状态')
+    return status.data
+  }
+  const handleTunToggle = async (value: boolean) => {
+    if (value) {
+      const action = tunAction(await check())
+      if (action !== 'ready') {
+        setPrompt(action)
+        return
+      }
+    }
     await patchVerge({ enable_tun_mode: value })
   }
-
+  const confirmTun = useLockFn(async () => {
+    if (!prompt) return
+    let stage: TunStep = '检查服务'
+    setFailure('')
+    try {
+      const outcome = await prepareTun(prompt, {
+        progress: (step) => {
+          stage = step
+          setPhase(step)
+        },
+        check,
+        install: installService,
+        restart: restartCore,
+        enable: async () => {
+          if (!mountedRef.current) throw new Error('已离开设置')
+          await patchVerge({ enable_tun_mode: true })
+        },
+      })
+      if (outcome !== 'ready') {
+        setPrompt(outcome)
+        return
+      }
+      setPrompt(undefined)
+      showNotice.success('虚拟网卡已开启')
+    } catch {
+      const help: Record<TunStep, string> = {
+        检查服务: '暂时无法检查服务状态，请稍后重试。',
+        等待系统授权: '安装未完成。请在系统弹窗中允许安装，或稍后再试。',
+        切换网络服务: '网络服务还未就绪，虚拟网卡未开启。请稍后重试。',
+        开启虚拟网卡: '服务已就绪，但未能开启虚拟网卡。请重试或运行网络诊断。',
+      }
+      setFailure(help[stage])
+      void mutateSystemState()
+    } finally {
+      setPhase(undefined)
+    }
+  })
   const onInstallService = useLockFn(async () => {
     try {
       await installServiceAndRestartCore()
@@ -209,12 +283,6 @@ const ProxyControlSwitches = ({
       showNotice.error(err)
     }
   })
-
-  const switchMode =
-    mode ??
-    (label === t('settings.sections.system.toggles.tunMode') ? 'tun' : 'system')
-  const isSystemProxyMode = switchMode === 'system'
-  const isTunMode = switchMode === 'tun'
 
   return (
     <Box sx={{ width: '100%', pr: noRightPadding ? 1 : 2 }}>
@@ -248,7 +316,7 @@ const ProxyControlSwitches = ({
           }
           onToggle={handleTunToggle}
           onError={onError}
-          disabled={!isTunModeAvailable}
+          disabled={!!phase}
           highlight={enable_tun_mode || false}
           extraIcons={
             <>
@@ -288,6 +356,62 @@ const ProxyControlSwitches = ({
         />
       )}
 
+      <Dialog
+        open={!!prompt}
+        fullWidth
+        maxWidth="xs"
+        onClose={() => {
+          if (!phase) setPrompt(undefined)
+        }}
+        aria-labelledby="tun-setup-title"
+      >
+        <DialogTitle id="tun-setup-title">
+          {prompt === 'restart'
+            ? '切换到系统服务？'
+            : '安装虚拟网卡所需的服务？'}
+        </DialogTitle>
+        <DialogContent>
+          <Stack spacing={1.5}>
+            <Typography variant="body2" sx={{ lineHeight: 1.85 }}>
+              {prompt === 'restart'
+                ? '系统服务已经安装。切换后会自动开启虚拟网卡，无需重复安装。'
+                : '首次使用虚拟网卡需要安装 MuaCloud 系统服务。请在系统弹窗中允许安装，完成后会自动开启虚拟网卡。'}
+            </Typography>
+            <Typography variant="body2" color="text.secondary">
+              切换时网络可能短暂中断。也可以稍后再试，继续使用系统代理。
+            </Typography>
+            {phase && (
+              <Stack role="status" spacing={1}>
+                <LinearProgress />
+                <Typography variant="body2">{phase}…</Typography>
+              </Stack>
+            )}
+            {failure && <Alert severity="warning">{failure}</Alert>}
+          </Stack>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2.5 }}>
+          <Button
+            color="inherit"
+            disabled={!!phase}
+            onClick={() => setPrompt(undefined)}
+          >
+            稍后再说
+          </Button>
+          <Button
+            variant="contained"
+            disabled={!!phase}
+            onClick={() => void confirmTun()}
+          >
+            {phase
+              ? '处理中…'
+              : failure
+                ? '重试'
+                : prompt === 'restart'
+                  ? '切换并开启'
+                  : '安装并开启'}
+          </Button>
+        </DialogActions>
+      </Dialog>
       {canOpenPlatformDialogs && (
         <Suspense fallback={null}>
           <SysproxyViewer ref={sysproxyRef} />

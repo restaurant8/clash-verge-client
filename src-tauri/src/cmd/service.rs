@@ -30,6 +30,9 @@ pub async fn repair_service() -> CmdResult {
 
 #[tauri::command]
 pub async fn is_service_available() -> CmdResult<bool> {
-    service::is_service_available().await.stringify_err()?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), service::is_service_available())
+        .await
+        .stringify_err()?
+        .stringify_err()?;
     Ok(true)
 }

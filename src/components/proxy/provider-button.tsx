@@ -18,7 +18,7 @@ import {
 } from '@mui/material'
 import { useLockFn } from 'ahooks'
 import dayjs from 'dayjs'
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { updateProxyProvider } from 'tauri-plugin-mihomo-api'
 
@@ -53,6 +53,10 @@ export const ProviderButton = () => {
   const [updating, setUpdating] = useState<Record<string, boolean>>({})
 
   // 检查是否有提供者
+  useEffect(() => {
+    void refreshProxyProviders()
+  }, [refreshProxyProviders])
+
   const hasProviders = Object.keys(proxyProviders || {}).length > 0
 
   // 更新单个代理提供者

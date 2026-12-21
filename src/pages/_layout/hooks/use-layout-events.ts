@@ -13,7 +13,10 @@ export const useLayoutEvents = (
     let disposed = false
     const revalidateKeys = (keys: readonly string[]) => {
       keys.forEach((key) => {
-        queryClient.invalidateQueries({ queryKey: [key] })
+        queryClient.invalidateQueries(
+          { queryKey: [key] },
+          { cancelRefetch: key !== 'getProxies' },
+        )
       })
     }
 

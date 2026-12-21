@@ -3,13 +3,15 @@ use clash_verge_logging::{Type, logging};
 use serde_json::json;
 use smartstring::alias::String;
 
-use tauri::{Emitter as _, WebviewWindow};
+use tauri::Emitter as _;
 
 #[derive(Debug)]
 pub enum FrontendEvent<'a> {
     RefreshClash,
     RefreshVerge,
     RefreshProfiles,
+    RefreshProxyConfig,
+    RequestTunSetup(&'static str),
     NoticeMessage { status: &'a str, message: String },
     ProfileChanged { current_profile_id: &'a String },
     TimerUpdated { profile_index: &'a String },
@@ -21,20 +23,12 @@ pub enum FrontendEvent<'a> {
 pub struct NotificationSystem {}
 
 impl NotificationSystem {
-    fn emit_to_window(window: &WebviewWindow, event: FrontendEvent) {
-        let (event_name, Ok(payload)) = Self::serialize_event(event) else {
-            return;
-        };
-
-        if let Err(e) = window.emit(event_name, payload) {
-            logging!(warn, Type::Frontend, "Event emit failed: {}", e);
-        }
-    }
-
     fn serialize_event(event: FrontendEvent) -> (&'static str, Result<serde_json::Value, serde_json::Error>) {
         match event {
             FrontendEvent::RefreshClash => ("muacloud://refresh-clash-config", Ok(json!("yes"))),
             FrontendEvent::RefreshVerge => ("muacloud://refresh-verge-config", Ok(json!("yes"))),
+            FrontendEvent::RequestTunSetup(action) => ("muacloud://prepare-tun", Ok(json!(action))),
+            FrontendEvent::RefreshProxyConfig => ("muacloud://refresh-proxy-config", Ok(json!(null))),
             FrontendEvent::RefreshProfiles => ("muacloud://refresh-profiles", Ok(json!("yes"))),
             FrontendEvent::NoticeMessage { status, message } => {
                 ("muacloud://notice-message", serde_json::to_value((status, message)))
@@ -47,8 +41,20 @@ impl NotificationSystem {
     }
 
     pub(crate) fn send_event(event: FrontendEvent) {
-        if let Some(window) = WindowManager::get_main_window() {
-            Self::emit_to_window(&window, event);
+        let (event_name, Ok(payload)) = Self::serialize_event(event) else {
+            return;
+        };
+        // WebView2 may hold its dispatcher while a native call is in progress.
+        // Queue the notification without synchronously waiting for that window.
+        let Some(app) = crate::APP_HANDLE.get() else { return };
+        if let Err(err) = app.run_on_main_thread(move || {
+            if let Some(window) = WindowManager::get_main_window()
+                && let Err(err) = window.emit(event_name, payload)
+            {
+                logging!(warn, Type::Frontend, "Event emit failed: {err}");
+            }
+        }) {
+            logging!(warn, Type::Frontend, "Event dispatch failed: {err}");
         }
     }
 }

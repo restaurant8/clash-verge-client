@@ -73,6 +73,9 @@ impl CoreManager {
             return result;
         }
 
+        #[cfg(target_os = "macos")]
+        crate::utils::resolve::dns::sync_running_dns();
+
         // 回退 sidecar 后,后台等待服务就绪再交接
         #[cfg(target_os = "windows")]
         if matches!(*self.get_running_mode(), RunningMode::Sidecar) {
@@ -146,7 +149,7 @@ impl CoreManager {
     #[cfg(target_os = "windows")]
     async fn wait_for_service_if_needed(&self) {
         use crate::{config::Config, constants::timing, core::service};
-        use backon::{ConstantBuilder, Retryable as _};
+        use tokio::time::{Instant, sleep, timeout_at};
 
         let tun_enabled = Config::verge().await.latest_arc().enable_tun_mode.unwrap_or(false);
         let service_ready = matches!(SERVICE_MANAGER.current().await, ServiceStatus::Ready);
@@ -163,33 +166,28 @@ impl CoreManager {
             return;
         }
 
-        let max_times = timing::SERVICE_WAIT_MAX.as_millis() / timing::SERVICE_WAIT_INTERVAL.as_millis();
-        let backoff = ConstantBuilder::default()
-            .with_delay(timing::SERVICE_WAIT_INTERVAL)
-            .with_max_times(max_times as usize);
-
-        let _ = (|| async {
+        if crate::utils::windows_service::confirmed_inactive().await {
+            logging!(
+                info,
+                Type::Core,
+                "Windows service is stopped or missing; skipping IPC retries"
+            );
+            return;
+        }
+        let deadline = Instant::now() + timing::SERVICE_WAIT_MAX;
+        while Instant::now() < deadline {
             if matches!(SERVICE_MANAGER.current().await, ServiceStatus::Ready) {
-                return Ok(());
+                return;
             }
-
-            // If the service IPC path is not ready yet, treat it as transient and retry.
-            // Running init/refresh too early can mark service state unavailable and break later config reloads.
-            if !service::is_service_ipc_path_exists() {
-                return Err(anyhow::anyhow!("Service IPC not ready"));
+            if service::is_service_ipc_path_exists()
+                && matches!(timeout_at(deadline, SERVICE_MANAGER.init()).await, Ok(Ok(())))
+            {
+                // A user-approved service operation must never be interrupted.
+                let _ = SERVICE_MANAGER.refresh().await;
+                return;
             }
-
-            SERVICE_MANAGER.init().await?;
-            let _ = SERVICE_MANAGER.refresh().await;
-
-            if matches!(SERVICE_MANAGER.current().await, ServiceStatus::Ready) {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!("Service not ready"))
-            }
-        })
-        .retry(backoff)
-        .await;
+            sleep(timing::SERVICE_WAIT_INTERVAL).await;
+        }
     }
 
     /// 在窗口内等待服务就绪,再从 sidecar 交接到 service
@@ -292,7 +290,7 @@ impl CoreManager {
         );
         self.stop_core_by_sidecar();
 
-        match self.start_core_by_service().await {
+        match Box::pin(self.start_core_by_service()).await {
             Ok(()) => {
                 logging!(info, Type::Core, "handoff to service mode succeeded");
                 HandoffOutcome::Done
@@ -304,7 +302,7 @@ impl CoreManager {
                     "handoff to service failed: {}; restarting sidecar",
                     e
                 );
-                if let Err(e2) = self.start_core_by_sidecar().await {
+                if let Err(e2) = Box::pin(self.start_core_by_sidecar()).await {
                     logging!(
                         error,
                         Type::Core,

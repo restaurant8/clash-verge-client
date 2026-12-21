@@ -44,6 +44,7 @@ import {
   useProxiesData,
   useRulesData,
 } from '@/providers/app-data-context'
+import { useDelayDisplay } from '@/providers/delay-display-context'
 import delayManager from '@/services/delay'
 import { debugLog } from '@/utils/debug'
 
@@ -65,8 +66,9 @@ type ProxySortType = 0 | 1 | 2
 
 function convertDelayColor(
   delayValue: number,
+  timeout: number,
 ): 'success' | 'warning' | 'error' | 'primary' | 'default' {
-  const colorStr = delayManager.formatDelayColor(delayValue)
+  const colorStr = delayManager.formatDelayColor(delayValue, timeout)
   if (!colorStr) return 'default'
 
   const mainColor = colorStr.split('.')[0]
@@ -85,7 +87,10 @@ function convertDelayColor(
   }
 }
 
-function getSignalIcon(delay: number): {
+function getSignalIcon(
+  delay: number,
+  timeout: number,
+): {
   icon: React.ReactElement
   text: string
   color: string
@@ -96,7 +101,7 @@ function getSignalIcon(delay: number): {
     return { icon: <SignalNone />, text: '未测试', color: 'text.secondary' }
   if (delay > 1e5)
     return { icon: <SignalError />, text: '错误', color: 'error.main' }
-  if (delay === 0 || delay >= 10000)
+  if (delay === 0 || delay >= timeout)
     return { icon: <SignalError />, text: '超时', color: 'error.main' }
   if (delay >= 500)
     return { icon: <SignalWeak />, text: '延迟较高', color: 'error.main' }
@@ -119,7 +124,8 @@ export const CurrentProxyCard = () => {
   const { verge } = useVerge()
   const { current: currentProfile } = useProfiles()
   const autoDelayEnabled = verge?.enable_auto_delay_detection ?? false
-  const defaultLatencyTimeout = verge?.default_latency_timeout
+  const defaultLatencyTimeout = verge?.default_latency_timeout || 10000
+  const { formatDelay, sortByDelay } = useDelayDisplay()
   const autoDelayIntervalMs = useMemo(() => {
     const rawInterval = verge?.auto_delay_detection_interval_minutes
     const intervalMinutes =
@@ -530,7 +536,7 @@ export const CurrentProxyCard = () => {
   // 信号图标（增加非空校验）
   const signalInfo =
     currentProxy && state.selection.group
-      ? getSignalIcon(currentDelay)
+      ? getSignalIcon(currentDelay, defaultLatencyTimeout)
       : { icon: <SignalNone />, text: '未初始化', color: 'text.secondary' }
 
   const checkCurrentProxyDelay = useCallback(async () => {
@@ -634,8 +640,12 @@ export const CurrentProxyCard = () => {
         <Typography noWrap>{selected}</Typography>
         <Chip
           size="small"
-          label={delayManager.formatDelay(delayValue)}
-          color={convertDelayColor(delayValue)}
+          label={formatDelay(
+            delayValue,
+            defaultLatencyTimeout,
+            state.proxyData.records[selected],
+          )}
+          color={convertDelayColor(delayValue, defaultLatencyTimeout)}
         />
       </Box>
     )
@@ -739,49 +749,20 @@ export const CurrentProxyCard = () => {
         return proxiesToSort
       }
 
-      const list = [...proxiesToSort]
-
       if (sortType === 1) {
-        const refreshTick = delaySortRefresh
-        const effectiveTimeout =
-          typeof defaultLatencyTimeout === 'number' && defaultLatencyTimeout > 0
-            ? defaultLatencyTimeout
-            : 10000
-
-        const categorizeDelay = (delay: number): [number, number] => {
-          if (!Number.isFinite(delay)) return [5, Number.MAX_SAFE_INTEGER]
-          if (delay > 1e5) return [4, delay]
-          if (delay === 0 || (delay >= effectiveTimeout && delay <= 1e5)) {
-            return [3, delay || effectiveTimeout]
-          }
-          if (delay < 0) return [5, Number.MAX_SAFE_INTEGER]
-          return [0, delay]
-        }
-
-        list.sort((a, b) => {
-          const recordA = state.proxyData.records[a.name]
-          const recordB = state.proxyData.records[b.name]
-
-          const [ar, av] = recordA
-            ? categorizeDelay(
-                delayManager.getDelayFix(recordA, state.selection.group),
-              )
-            : [6, Number.MAX_SAFE_INTEGER]
-          const [br, bv] = recordB
-            ? categorizeDelay(
-                delayManager.getDelayFix(recordB, state.selection.group),
-              )
-            : [6, Number.MAX_SAFE_INTEGER]
-
-          if (ar !== br) return ar - br
-          if (av !== bv) return av - bv
-          return refreshTick >= 0 ? a.name.localeCompare(b.name) : 0
-        })
-      } else {
-        list.sort((a, b) => a.name.localeCompare(b.name))
+        void delaySortRefresh
+        const { records } = state.proxyData
+        return sortByDelay(
+          proxiesToSort,
+          defaultLatencyTimeout,
+          ({ name }) =>
+            records[name]
+              ? delayManager.getDelayFix(records[name], state.selection.group)
+              : -1,
+          ({ name }) => records[name] ?? name,
+        )
       }
-
-      return list
+      return proxiesToSort.slice().sort((a, b) => a.name.localeCompare(b.name))
     }
 
     if (isDirectMode) {
@@ -819,6 +800,7 @@ export const CurrentProxyCard = () => {
     state.selection.group,
     sortType,
     delaySortRefresh,
+    sortByDelay,
     defaultLatencyTimeout,
   ])
 
@@ -855,7 +837,7 @@ export const CurrentProxyCard = () => {
         <Tooltip
           title={
             currentProxy
-              ? `${signalInfo.text}: ${delayManager.formatDelay(currentDelay)}`
+              ? `${signalInfo.text}: ${formatDelay(currentDelay, defaultLatencyTimeout, currentProxy)}`
               : '无代理节点'
           }
         >
@@ -973,8 +955,12 @@ export const CurrentProxyCard = () => {
             {currentProxy && !isDirectMode && (
               <Chip
                 size="small"
-                label={delayManager.formatDelay(currentDelay)}
-                color={convertDelayColor(currentDelay)}
+                label={formatDelay(
+                  currentDelay,
+                  defaultLatencyTimeout,
+                  currentProxy,
+                )}
+                color={convertDelayColor(currentDelay, defaultLatencyTimeout)}
               />
             )}
           </Box>
@@ -1053,8 +1039,15 @@ export const CurrentProxyCard = () => {
                         </Typography>
                         <Chip
                           size="small"
-                          label={delayManager.formatDelay(delayValue)}
-                          color={convertDelayColor(delayValue)}
+                          label={formatDelay(
+                            delayValue,
+                            defaultLatencyTimeout,
+                            state.proxyData.records[proxy.name] ?? proxy.name,
+                          )}
+                          color={convertDelayColor(
+                            delayValue,
+                            defaultLatencyTimeout,
+                          )}
                           sx={{
                             minWidth: '60px',
                             height: '22px',

@@ -47,6 +47,20 @@ pub async fn toggle_system_proxy() -> bool {
 pub async fn toggle_tun_mode(not_save_file: Option<bool>) -> bool {
     let current = Config::verge().await.latest_arc().enable_tun_mode.unwrap_or(false);
     let enable = !current;
+    // Tray and keyboard shortcuts must request the same consent as Settings.
+    if enable && !tauri_plugin_clash_verge_sysinfo::is_current_app_handle_admin(handle::Handle::app_handle()) {
+        use crate::core::{CoreManager, manager::RunningMode, service, tray::Tray};
+        let serving = matches!(*CoreManager::global().get_running_mode(), RunningMode::Service);
+        let available = service::startup_service_available().await;
+        if !serving || !available {
+            if !crate::module::lightweight::exit_lightweight_mode().await {
+                crate::utils::window_manager::WindowManager::show_main_window().await;
+            }
+            handle::Handle::request_tun_setup(if available { "restart" } else { "install" });
+            let _ = Tray::global().update_menu().await;
+            return false;
+        }
+    }
 
     match super::patch_verge(
         &IVerge {

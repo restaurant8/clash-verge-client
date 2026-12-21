@@ -21,7 +21,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Outlet, useLocation, useNavigate } from 'react-router'
 
-import brandLogo from '@/assets/image/muacloud-logo.svg'
+import brandLogo from '@/assets/image/muacloud-icon.png'
 import { BaseErrorBoundary } from '@/components/base'
 import { LayoutItem } from '@/components/layout/layout-item'
 import { LayoutTraffic } from '@/components/layout/layout-traffic'
@@ -29,6 +29,7 @@ import { NoticeManager } from '@/components/layout/notice-manager'
 import { UpdateButton } from '@/components/layout/update-button'
 import { WindowControls } from '@/components/layout/window-controller'
 import { CrispSupport } from '@/components/xboard/crisp-support'
+import { NetworkMonitor } from '@/components/xboard/network-monitor'
 import { XboardAnnouncementDialog } from '@/components/xboard/xboard-announcement-dialog'
 import { XboardUpdateDialog } from '@/components/xboard/xboard-update-dialog'
 import { useI18n } from '@/hooks/use-i18n'
@@ -427,6 +428,7 @@ const Layout = () => {
     <ThemeProvider theme={theme}>
       {/* 左侧底部窗口控制按钮 */}
       <NoticeManager position={verge?.notice_position} />
+      <NetworkMonitor />
       <CrispSupport />
       <XboardAnnouncementDialog />
       <XboardUpdateDialog />
@@ -494,6 +496,9 @@ const Layout = () => {
                   }}
                 >
                   <img src={brandLogo} alt="" className="brand-logo" />
+                  <div className="brand-text">
+                    <span>{remote.remoteConfig.APP_NAME || 'MuaCloud'}</span>
+                  </div>
                 </div>
                 <UpdateButton className="the-newbtn" />
               </div>

@@ -1,8 +1,5 @@
 use serde_yaml_ng::{Mapping, Value};
 
-#[cfg(target_os = "macos")]
-use crate::process::AsyncHandler;
-
 macro_rules! revise {
     ($map: expr, $key: expr, $val: expr) => {
         let ret_key = Value::String($key.into());
@@ -61,29 +58,40 @@ pub fn use_tun(mut config: Mapping, enable: bool) -> Mapping {
             if ipv6_val && !dns_val.contains_key(Value::from("fake-ip-range6")) {
                 revise!(dns_val, "fake-ip-range6", "fdfe:dcba:9876::1/64");
             }
-
-            #[cfg(target_os = "macos")]
-            {
-                AsyncHandler::spawn(move || async move {
-                    crate::utils::resolve::dns::restore_public_dns().await;
-                    crate::utils::resolve::dns::set_public_dns("114.114.114.114".to_string()).await;
-                });
-            }
         }
 
         // 当TUN启用时，将修改后的DNS配置写回
         revise!(config, "dns", dns_val);
-    } else {
-        // TUN未启用时，仅恢复系统DNS，不修改配置文件中的DNS设置
-        #[cfg(target_os = "macos")]
-        AsyncHandler::spawn(move || async move {
-            crate::utils::resolve::dns::restore_public_dns().await;
-        });
     }
-
     // 更新TUN配置
     revise!(tun_val, "enable", enable);
     revise!(config, "tun", tun_val);
 
     config
+}
+
+/// Fill in the default after profile overrides, including scripts replacing the whole tun section.
+pub fn ensure_mtu(config: &mut Mapping) {
+    if let Some(tun) = config.get_mut("tun").and_then(Value::as_mapping_mut)
+        && matches!(tun.get("mtu"), None | Some(Value::Null))
+    {
+        revise!(tun, "mtu", 1500);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mtu_is_defaulted_only_when_absent_or_null() {
+        for (input, expected) in [
+            ("tun: {}", 1500),
+            ("tun: {mtu: null}", 1500),
+            ("tun: {mtu: 1370}", 1370),
+        ] {
+            let mut config: Mapping = serde_yaml_ng::from_str(input).unwrap();
+            ensure_mtu(&mut config);
+            assert_eq!(config["tun"]["mtu"], expected);
+        }
+    }
 }

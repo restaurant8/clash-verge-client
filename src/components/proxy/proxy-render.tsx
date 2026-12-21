@@ -184,7 +184,7 @@ export const ProxyRender = memo(function ProxyRender(props: RenderProps) {
         headState={headState!}
         onLocation={() => onLocation(group)}
         onCheckDelay={() => onCheckAll(group.name)}
-        onHeadState={(p) => onHeadState(group.name, p)}
+        onHeadState={(p) => onHeadState(group.name, { open: true, ...p })}
       />
     )
   }

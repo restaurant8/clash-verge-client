@@ -4,6 +4,8 @@ import {
   UploadRounded,
 } from '@mui/icons-material'
 import {
+  Alert,
+  LinearProgress,
   Button,
   Chip,
   CircularProgress,
@@ -33,14 +35,18 @@ const TrafficRecordsPage = () => {
   const { session, appConfig, resourceCache, loadTrafficLogs } = useXboard()
   const [refreshingLogs, setRefreshingLogs] = useState(false)
 
+  const [failed, setFailed] = useState(false)
   useEffect(() => {
-    void loadTrafficLogs()
+    void loadTrafficLogs().catch(() => setFailed(true))
   }, [loadTrafficLogs])
 
   const refreshLogs = useLockFn(async () => {
     setRefreshingLogs(true)
     try {
       await loadTrafficLogs(true)
+      setFailed(false)
+    } catch {
+      setFailed(true)
     } finally {
       setRefreshingLogs(false)
     }
@@ -106,31 +112,34 @@ const TrafficRecordsPage = () => {
       }
     >
       <Stack spacing={2}>
+        {failed && (
+          <Alert severity="warning">暂时无法获取流量记录，请刷新后重试。</Alert>
+        )}
         <Grid container spacing={1.5}>
           <Grid size={{ xs: 12, md: 4 }}>
             <XboardMetric
-              label="本月上传"
+              label="累计上传"
               value={formatBytes(summary.upload)}
               helper={<UploadRounded fontSize="small" />}
             />
           </Grid>
           <Grid size={{ xs: 12, md: 4 }}>
             <XboardMetric
-              label="本月下载"
+              label="累计下载"
               value={formatBytes(summary.download)}
               helper={<DownloadRounded fontSize="small" />}
             />
           </Grid>
           <Grid size={{ xs: 12, md: 4 }}>
             <XboardMetric
-              label="本月合计"
+              label="总计流量"
               value={formatBytes(summary.upload + summary.download)}
               helper={`${trafficLogs.length} 条记录`}
             />
           </Grid>
         </Grid>
 
-        <XboardPanel title="官方流量记录">
+        <XboardPanel title="流量明细">
           {trafficLogs.length ? (
             <TableContainer>
               <Table size="small">
@@ -168,6 +177,15 @@ const TrafficRecordsPage = () => {
                         </TableCell>
                         <TableCell align="right">
                           {formatBytes(total)}
+                          <LinearProgress
+                            variant="determinate"
+                            value={Math.min(
+                              100,
+                              (100 * total) /
+                                Math.max(1, summary.upload + summary.download),
+                            )}
+                            sx={{ mt: 0.5, height: 3, borderRadius: 1 }}
+                          />
                         </TableCell>
                         <TableCell align="right">
                           <Chip

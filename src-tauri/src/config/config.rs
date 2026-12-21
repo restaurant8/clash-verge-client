@@ -74,10 +74,10 @@ impl Config {
         clash_verge_i18n::sync_locale(verge.language.as_deref());
 
         // init Tun mode
-        let handle = Handle::app_handle();
-        let is_admin = is_current_app_handle_admin(handle);
-        let is_service_available = service::is_service_available().await.is_ok();
-        if !is_admin && !is_service_available {
+        if !verge.enable_tun_mode.unwrap_or(false) || is_current_app_handle_admin(Handle::app_handle()) {
+            return Ok(());
+        }
+        if !service::startup_service_available().await {
             let verge = Self::verge().await;
             verge.edit_draft(|d| {
                 d.enable_tun_mode = Some(false);

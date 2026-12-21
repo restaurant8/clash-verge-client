@@ -60,32 +60,39 @@ export const LayoutItem = (props: Props) => {
       ]}
     >
       <ListItemButton
+        data-menu-section={
+          ['/plans', '/traffic-records', '/account'].includes(to) || undefined
+        }
+        disableRipple
+        aria-current={match ? 'page' : undefined}
         selected={!!match}
         {...(dragHandleProps ?? {})}
         sx={[
           {
             borderRadius: 2,
             marginLeft: 1.25,
-            paddingLeft: 1,
+            paddingLeft: 2,
             paddingRight: 1,
             marginRight: 1.25,
             cursor: draggable ? 'grab' : 'pointer',
             '&:active': draggable ? { cursor: 'grabbing' } : {},
             '& .MuiListItemText-primary': {
-              color: 'text.primary',
-              fontWeight: '700',
+              color: 'text.secondary',
+              fontWeight: 500,
+              letterSpacing: '0.04em',
             },
           },
           ({ palette: { mode, primary } }) => {
             const bgcolor =
               mode === 'light'
-                ? alpha(primary.main, 0.15)
-                : alpha(primary.main, 0.35)
-            const color = mode === 'light' ? '#1f1f1f' : '#ffffff'
+                ? alpha(primary.main, 0.095)
+                : alpha(primary.main, 0.16)
+            const color = mode === 'light' ? primary.dark : primary.main
             return {
               '&.Mui-selected': { bgcolor },
               '&.Mui-selected:hover': { bgcolor },
-              '&.Mui-selected .MuiListItemText-primary': { color },
+              '&.Mui-selected .MuiListItemText-primary, &.Mui-selected .MuiListItemIcon-root':
+                { color, fontWeight: 700 },
             }
           },
         ]}
@@ -93,14 +100,14 @@ export const LayoutItem = (props: Props) => {
         aria-label={navCollapsed ? children : undefined}
         onClick={() => {
           const nextPath = onActivate?.()
-          navigate(nextPath ?? to)
+          if (nextPath || !match) navigate(nextPath ?? to)
         }}
       >
         {(effectiveMenuIcon === 'monochrome' || !effectiveMenuIcon) && (
           <ListItemIcon
             sx={{
-              color: 'text.primary',
-              marginLeft: '6px',
+              color: 'text.secondary',
+              minWidth: 35,
               cursor: draggable ? 'grab' : 'inherit',
             }}
           >
@@ -109,13 +116,12 @@ export const LayoutItem = (props: Props) => {
         )}
         {effectiveMenuIcon === 'colorful' && (
           <ListItemIcon sx={{ cursor: draggable ? 'grab' : 'inherit' }}>
-            {icon[1]}
+            {icon[1] ?? icon[0]}
           </ListItemIcon>
         )}
         <ListItemText
           sx={{
-            textAlign: 'center',
-            marginLeft: effectiveMenuIcon === 'disable' ? '' : '-35px',
+            textAlign: effectiveMenuIcon === 'disable' ? 'center' : 'left',
           }}
           primary={children}
         />

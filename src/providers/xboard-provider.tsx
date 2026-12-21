@@ -1,11 +1,4 @@
-import {
-  Alert,
-  Box,
-  Button,
-  CircularProgress,
-  Stack,
-  Typography,
-} from '@mui/material'
+import { invoke } from '@tauri-apps/api/core'
 import {
   ReactNode,
   useCallback,
@@ -14,11 +7,14 @@ import {
   useRef,
   useState,
 } from 'react'
-import { invoke } from '@tauri-apps/api/core'
 
-import { patchVergeConfig, stopCore } from '@/services/cmds'
-import { setDelayDisplayScale } from '@/services/delay'
+import { usePayment } from '@/hooks/use-payment'
+import { DelayDisplayContext } from '@/providers/delay-display-context'
+import { patchVergeConfig } from '@/services/cmds'
+import { createDelayDisplay } from '@/services/delay'
 import { showNotice } from '@/services/notice-service'
+import { queryClient } from '@/services/query-client'
+import { serverList } from '@/services/xboard/account-state'
 import {
   XBOARD_AUTH_EXPIRED_EVENT,
   XboardApiClient,
@@ -40,14 +36,12 @@ import {
 } from '@/services/xboard/session'
 import {
   ensureXboardSubscriptionProfile,
-  getCachedXboardSubscriptionTokens,
-  restartCoreForXboard,
+  getActiveSubscriptionToken,
 } from '@/services/xboard/subscription'
 import type {
   XboardAccountSnapshot,
   XboardAuthPayload,
   XboardBootstrapData,
-  XboardConnectionState,
   XboardRecord,
   XboardResourceCache,
   XboardRemoteConfig,
@@ -96,14 +90,9 @@ const createEmptyResourceCache = (): XboardResourceCache => ({
 /**
  * Cooldown between automatic startup subscription re-pulls. Within this window
  * the app boots straight from the cached profile instead of re-fetching the
- * subscription on every launch. Manual "刷新订阅" always bypasses this.
+ * subscription on every launch. Manual "更新节点" always bypasses this.
  */
 const SUBSCRIPTION_SYNC_COOLDOWN_MS = 2 * 60 * 60 * 1000
-
-type SubscriptionInitializationState = {
-  status: 'idle' | 'loading' | 'error'
-  message?: string
-}
 
 /** 关闭代理的 IPC 超时上限：超时按失败处理，避免卡死登出/断开流程。 */
 const FORCE_DISABLE_PROXY_TIMEOUT_MS = 3000
@@ -152,23 +141,35 @@ const fallbackUnlessAuthExpired = <T,>(error: unknown, fallback: T) => {
 const loadAccountSnapshot = async (
   client: XboardApiClient,
   session: XboardSession,
-  verifySession = true,
+  verifySession: boolean,
+  onDetails: (user: XboardRecord, subscription: XboardRecord) => void,
 ): Promise<XboardAccountSnapshot> => {
   if (verifySession) {
     await client.checkLogin(session.authData)
   }
 
-  const [userInfo, subscribeInfo, serverPayload, appConfig, noticePayload] =
+  // Customer support can identify a verified account even when the
+  // server list is delayed or unavailable. Entitlements still wait for it.
+  const details = Promise.all([
+    client.userInfo(session.authData),
+    client.getSubscribe(session.authData),
+  ]).then(([user, subscription]) => {
+    if (
+      !subscription ||
+      typeof subscription !== 'object' ||
+      Array.isArray(subscription)
+    ) {
+      throw new Error('套餐信息暂时不可用')
+    }
+    onDetails(user, subscription)
+    return { userInfo: user, subscribeInfo: subscription }
+  })
+  const [{ userInfo, subscribeInfo }, serverPayload, appConfig, noticePayload] =
     await Promise.all([
-      client
-        .userInfo(session.authData)
-        .catch((error) => fallbackUnlessAuthExpired(error, { error })),
-      client
-        .getSubscribe(session.authData)
-        .catch((error) => fallbackUnlessAuthExpired(error, { error })),
+      details,
       client
         .fetchServers(session.authData)
-        .catch((error) => fallbackUnlessAuthExpired(error, [])),
+        .catch((error) => fallbackUnlessAuthExpired(error, undefined)),
       session.subscribeToken
         ? client.appConfig(session.subscribeToken).catch(() => undefined)
         : undefined,
@@ -176,7 +177,6 @@ const loadAccountSnapshot = async (
         .notices(session.authData)
         .catch((error) => fallbackUnlessAuthExpired(error, [])),
     ])
-
   const subscribeToken = extractSubscribeToken(
     subscribeInfo,
     session.subscribeToken,
@@ -192,7 +192,7 @@ const loadAccountSnapshot = async (
     session: nextSession,
     userInfo,
     subscribeInfo,
-    servers: asArray(serverPayload),
+    servers: serverList(serverPayload),
     appConfig,
     notices: asArray(noticePayload),
   }
@@ -240,30 +240,6 @@ const loadPublicBootstrap = async (
   }
 }
 
-const loadSubscriptionProfile = async (
-  client: XboardApiClient,
-  remoteConfig: XboardRemoteConfig,
-  snapshot: XboardAccountSnapshot,
-) => {
-  if (!snapshot.session.subscribeToken) {
-    throw new Error('当前账号没有订阅 token')
-  }
-
-  if (!snapshot.servers.length) {
-    throw new Error('当前账号没有可用节点，请先购买套餐或联系客服')
-  }
-
-  const uid = await ensureXboardSubscriptionProfile(
-    client,
-    snapshot.session.subscribeToken,
-    remoteConfig,
-    snapshot.subscribeInfo,
-  )
-  // 记录成功拉取订阅的时间，供启动时的 2 小时冷却判断使用。
-  writeSubscriptionSyncAt(Date.now())
-  return uid
-}
-
 export const XboardProvider = ({ children }: { children: ReactNode }) => {
   const [remote, setRemote] = useState<XboardResolvedConfig>(() =>
     getCachedXboardConfig(),
@@ -280,26 +256,21 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
   const [resourceCache, setResourceCache] = useState<XboardResourceCache>(() =>
     createEmptyResourceCache(),
   )
-  const [booting, setBooting] = useState(true)
-  const [refreshing, setRefreshing] = useState(false)
+  const [refreshing, setRefreshing] = useState(Boolean(session))
   // 首次账号快照是否已落地；未落地前 UI 不应把空数据当成"待开通/已过期"
   const [accountHydrated, setAccountHydrated] = useState(false)
   const [lastError, setLastError] = useState<string | undefined>()
-  const [connection, setConnection] = useState<XboardConnectionState>({
-    status: 'disconnected',
-  })
+  const [profileReady, setProfileReady] = useState(false)
+  const syncRef = useRef<Promise<boolean> | null>(null)
   const lastAuthExpiredNoticeAtRef = useRef(0)
   const authOperationRef = useRef(0)
   const logoutInProgressRef = useRef(false)
-  const cachedSubscriptionTokensRef = useRef(new Set<string>())
-  const [subscriptionInitialization, setSubscriptionInitialization] =
-    useState<SubscriptionInitializationState>({ status: 'idle' })
-
   const client = useMemo(() => buildClient(remote), [remote])
 
-  useEffect(() => {
-    setDelayDisplayScale(remote.remoteConfig.delay_display_scale)
-  }, [remote.remoteConfig.delay_display_scale])
+  const delayDisplay = useMemo(
+    () => createDelayDisplay(remote.remoteConfig.delay_display_scale),
+    [remote.remoteConfig.delay_display_scale],
+  )
 
   // 远程下发的 DNS 策略:落盘后由内核配置生成流程在所有覆写之后合并。
   useEffect(() => {
@@ -315,7 +286,10 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
     void patchVergeConfig({ enable_dns_settings: enabled })
       .then(() => invoke('apply_dns_config', { apply: enabled }))
       .catch((error) =>
-        console.warn('[Xboard] failed to apply remote DNS overwrite switch', error),
+        console.warn(
+          '[Xboard] failed to apply remote DNS overwrite switch',
+          error,
+        ),
       )
   }, [remote.remoteConfig.dns_overwrite_enabled])
 
@@ -343,31 +317,7 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
     setAccountHydrated(true)
   }, [])
 
-  const syncSubscriptionProfile = useCallback(
-    async (
-      snapshot: XboardAccountSnapshot,
-      options: { noticeErrors?: boolean } = {},
-    ) => {
-      try {
-        const uid = await loadSubscriptionProfile(
-          client,
-          remote.remoteConfig,
-          snapshot,
-        )
-        setLastError(undefined)
-        return uid
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        setLastError(message)
-        if (options.noticeErrors) {
-          showNotice.error(`订阅自动加载失败：${message}`)
-        }
-        return undefined
-      }
-    },
-    [client, remote.remoteConfig],
-  )
-
+  const cancelPaymentRef = useRef<() => void>(() => {})
   const logout = useCallback(
     async (options: { force?: boolean } = {}) => {
       // 防重入：await 关代理期间重复触发（连点按钮 / 登录态失效事件叠加）只执行一次
@@ -376,6 +326,9 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
 
       // 立即作废所有进行中的账号/订阅操作，避免 await 期间旧请求回写状态
       authOperationRef.current += 1
+      cancelPaymentRef.current()
+      syncRef.current = null
+      setRefreshing(false)
 
       try {
         // 兜底：必须先确认系统代理/TUN 已关闭再清除登录态，
@@ -406,9 +359,10 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
       setAppConfig(undefined)
       setNotices([])
       setAccountHydrated(false)
-      setConnection({ status: 'disconnected' })
       setRefreshing(false)
-      setSubscriptionInitialization({ status: 'idle' })
+      setProfileReady(false)
+      setLastError(undefined)
+      syncRef.current = null
       clearResourceCache()
     },
     [clearResourceCache],
@@ -436,7 +390,6 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
       if (!isXboardAuthExpiredError(error)) return false
       const message = error.message || '登录状态已失效，请重新登录'
       setLastError(message)
-      setConnection({ status: 'disconnected' })
       void logout({ force: true })
       notifyAuthExpired(message)
       return true
@@ -456,7 +409,6 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
           : '登录状态已失效，请重新登录'
 
       setLastError(message)
-      setConnection({ status: 'disconnected' })
       void logout({ force: true })
       notifyAuthExpired(message)
     }
@@ -467,29 +419,104 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
     }
   }, [logout, notifyAuthExpired])
 
-  const refreshAccount = useCallback(async () => {
-    if (!session) return
-    setRefreshing(true)
-    setLastError(undefined)
-    try {
-      const snapshot = await loadAccountSnapshot(client, session)
-      applySnapshot(snapshot)
-      await syncSubscriptionProfile(snapshot, { noticeErrors: true })
-    } catch (error) {
-      if (handleAuthExpired(error)) return
-      const message = error instanceof Error ? error.message : String(error)
-      setLastError(message)
-      showNotice.error(`账号刷新失败：${message}`)
-    } finally {
-      setRefreshing(false)
-    }
-  }, [
-    applySnapshot,
-    client,
-    handleAuthExpired,
-    session,
-    syncSubscriptionProfile,
-  ])
+  // Startup, sign-in and manual updates share one writer. Never let a late
+  // result from the previous session replace the active subscription.
+  const syncAccount = useCallback(
+    (
+      api: XboardApiClient,
+      account: XboardSession,
+      config: XboardRemoteConfig,
+      reason: 'startup' | 'signin' | 'manual',
+    ): Promise<boolean> => {
+      if (logoutInProgressRef.current) return Promise.resolve(false)
+      if (syncRef.current) return syncRef.current
+      const operation = authOperationRef.current
+      const current = () => operation === authOperationRef.current
+      setRefreshing(true)
+      setLastError(undefined)
+      const task: Promise<boolean> = (async () => {
+        let stage = '账户或节点信息加载失败，请检查网络后重试'
+        try {
+          const active = await getActiveSubscriptionToken().catch(() => '')
+          if (!current()) return false
+          setProfileReady(Boolean(active && active === account.subscribeToken))
+          const snapshot = await loadAccountSnapshot(
+            api,
+            account,
+            reason !== 'signin',
+            (user, subscription) => {
+              if (current() && syncRef.current === task) {
+                setUserInfo(user)
+                setSubscribeInfo(subscription)
+              }
+            },
+          )
+          if (!current()) return false
+          applySnapshot(snapshot)
+          const token = snapshot.session.subscribeToken
+          const cached = Boolean(active && active === token)
+          setProfileReady(cached && snapshot.servers.length > 0)
+          if (!snapshot.servers.length) return false
+          if (!token) {
+            stage = '未能获取订阅信息，请稍后重试'
+            throw new Error(stage)
+          }
+          const age = Date.now() - (readSubscriptionSyncAt() ?? 0)
+          if (
+            reason === 'startup' &&
+            cached &&
+            age >= 0 &&
+            age < SUBSCRIPTION_SYNC_COOLDOWN_MS
+          )
+            return true
+          stage = '节点更新未完成，请稍后重试'
+          await ensureXboardSubscriptionProfile(
+            api,
+            token,
+            config,
+            snapshot.subscribeInfo,
+            current,
+          )
+          if (!current()) return false
+          writeSubscriptionSyncAt(Date.now())
+          // For a switch wait for a fresh core snapshot, not a pending reply
+          // from the previous account. Keep existing rows visible on a refresh.
+          const key = { queryKey: ['getProxies'] }
+          if (cached) {
+            await queryClient.invalidateQueries(key, { cancelRefetch: false })
+          } else {
+            await queryClient.resetQueries(key)
+          }
+          if (!current()) return false
+          setProfileReady(true)
+          if (queryClient.getQueryState(key.queryKey)?.status === 'error') {
+            stage = '本地服务未响应，请重试或运行网络诊断'
+            throw new Error(stage)
+          }
+          return true
+        } catch (error) {
+          if (current() && !handleAuthExpired(error)) setLastError(stage)
+          return false
+        } finally {
+          if (current()) {
+            syncRef.current = null
+            setRefreshing(false)
+          }
+        }
+      })()
+      syncRef.current = task
+      return task
+    },
+    [applySnapshot, handleAuthExpired],
+  )
+
+  const refreshAccount = useCallback(
+    () =>
+      session
+        ? syncAccount(client, session, remote.remoteConfig, 'manual')
+        : Promise.resolve(false),
+    [client, session, remote.remoteConfig, syncAccount],
+  )
 
   const loadPlans = useCallback(
     async (force = false) => {
@@ -512,26 +539,68 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
     [client, resourceCache.payments, resourceCache.plans, session],
   )
 
+  const orderRequestRef = useRef(0)
   const loadOrders = useCallback(
     async (force = false) => {
       if (!session) return
-      if (!force && resourceCache.orders) return
+      if (!force && resourceCache.orders) return resourceCache.orders
 
-      const orders = asArray(await client.orders(session.authData))
+      const operation = authOperationRef.current
+      const request = ++orderRequestRef.current
+      const payload = await client.orders(session.authData)
+      if (
+        operation !== authOperationRef.current ||
+        request !== orderRequestRef.current
+      )
+        return
+      const orders = [
+        payload,
+        payload?.data,
+        payload?.items,
+        payload?.list,
+        payload?.data?.data,
+      ].find(Array.isArray) as XboardRecord[] | undefined
+      if (
+        !orders ||
+        orders.some((order) => !order || typeof order !== 'object')
+      )
+        throw new Error('暂时无法读取订单记录')
       setResourceCache((prev) => ({
         ...prev,
         orders,
       }))
+      return orders
     },
     [client, resourceCache.orders, session],
   )
+
+  // A refresh started before payment confirmation may still carry the old
+  // entitlements. Wait for it before reading the confirmed order's benefits.
+  const refreshAfterPayment = useCallback(async () => {
+    const operation = authOperationRef.current
+    if (syncRef.current) await syncRef.current
+    if (operation !== authOperationRef.current) return false
+    return refreshAccount()
+  }, [refreshAccount])
+
+  const { payment, beginPayment, manageOrder, clearPayment } = usePayment(
+    session,
+    client,
+    refreshAfterPayment,
+    loadOrders,
+  )
+  useEffect(() => {
+    cancelPaymentRef.current = clearPayment
+  }, [clearPayment])
 
   const loadTickets = useCallback(
     async (force = false) => {
       if (!session) return
       if (!force && resourceCache.tickets) return
 
+      const operation = authOperationRef.current
       const tickets = asArray(await client.tickets(session.authData))
+      if (operation !== authOperationRef.current) return
       setResourceCache((prev) => ({
         ...prev,
         tickets,
@@ -545,7 +614,9 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
       if (!session || !id) return
       if (!force && resourceCache.ticketDetails[id]) return
 
+      const operation = authOperationRef.current
       const detail = await client.tickets(session.authData, id)
+      if (operation !== authOperationRef.current) return
       setResourceCache((prev) => ({
         ...prev,
         ticketDetails: {
@@ -593,11 +664,9 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
       nextSession: XboardSession,
       actionLabel: '登录' | '注册',
     ) => {
-      const operationId = ++authOperationRef.current
-      let hasCachedSubscription =
-        Boolean(nextSession.subscribeToken) &&
-        cachedSubscriptionTokensRef.current.has(nextSession.subscribeToken)
-
+      authOperationRef.current += 1
+      syncRef.current = null
+      setProfileReady(false)
       clearResourceCache()
       setUserInfo(undefined)
       setSubscribeInfo(undefined)
@@ -610,116 +679,16 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
       // 登录成功后回到正常的账号订阅模式
       setOfflineMode(false)
       saveOfflineMode(false)
-      setRefreshing(false)
-      setSubscriptionInitialization(
-        hasCachedSubscription ? { status: 'idle' } : { status: 'loading' },
-      )
       showNotice.success(`${actionLabel}成功，正在后台同步账号与订阅`)
-
-      void (async () => {
-        try {
-          if (!hasCachedSubscription && nextSession.subscribeToken) {
-            const cachedTokens = await getCachedXboardSubscriptionTokens()
-            cachedTokens.forEach((token) =>
-              cachedSubscriptionTokensRef.current.add(token),
-            )
-            hasCachedSubscription = cachedSubscriptionTokensRef.current.has(
-              nextSession.subscribeToken,
-            )
-            if (hasCachedSubscription) {
-              setSubscriptionInitialization({ status: 'idle' })
-            }
-          }
-
-          const snapshot = await loadAccountSnapshot(
-            authenticatedClient,
-            nextSession,
-            false,
-          )
-          if (authOperationRef.current !== operationId) return
-
-          applySnapshot(snapshot)
-          if (!snapshot.servers.length) {
-            setSubscriptionInitialization({ status: 'idle' })
-            return
-          }
-
-          const uid = await syncSubscriptionProfile(snapshot, {
-            noticeErrors: hasCachedSubscription,
-          })
-          if (authOperationRef.current !== operationId) return
-
-          if (uid) {
-            cachedSubscriptionTokensRef.current.add(
-              snapshot.session.subscribeToken,
-            )
-            setSubscriptionInitialization({ status: 'idle' })
-          } else if (!hasCachedSubscription) {
-            setSubscriptionInitialization({
-              status: 'error',
-              message: '订阅初始化失败，请检查网络后重试。',
-            })
-          }
-        } catch (error) {
-          if (authOperationRef.current !== operationId) return
-          if (handleAuthExpired(error)) return
-
-          const message = error instanceof Error ? error.message : String(error)
-          setLastError(message)
-          if (hasCachedSubscription) {
-            showNotice.error(`后台同步失败：${message}`)
-          } else {
-            setSubscriptionInitialization({ status: 'error', message })
-          }
-        }
-      })()
+      void syncAccount(
+        authenticatedClient,
+        nextSession,
+        remote.remoteConfig,
+        'signin',
+      )
     },
-    [
-      applySnapshot,
-      clearResourceCache,
-      handleAuthExpired,
-      syncSubscriptionProfile,
-    ],
+    [clearResourceCache, remote.remoteConfig, syncAccount],
   )
-
-  const retrySubscriptionInitialization = useCallback(async () => {
-    if (!session) return
-
-    setSubscriptionInitialization({ status: 'loading' })
-    setLastError(undefined)
-    try {
-      const snapshot = await loadAccountSnapshot(client, session)
-      applySnapshot(snapshot)
-
-      if (!snapshot.servers.length) {
-        setSubscriptionInitialization({ status: 'idle' })
-        return
-      }
-
-      const uid = await syncSubscriptionProfile(snapshot)
-      if (!uid) {
-        setSubscriptionInitialization({
-          status: 'error',
-          message: '订阅初始化失败，请检查网络后重试。',
-        })
-        return
-      }
-
-      cachedSubscriptionTokensRef.current.add(snapshot.session.subscribeToken)
-      setSubscriptionInitialization({ status: 'idle' })
-    } catch (error) {
-      if (handleAuthExpired(error)) return
-      const message = error instanceof Error ? error.message : String(error)
-      setLastError(message)
-      setSubscriptionInitialization({ status: 'error', message })
-    }
-  }, [
-    applySnapshot,
-    client,
-    handleAuthExpired,
-    session,
-    syncSubscriptionProfile,
-  ])
 
   const login = useCallback(
     async (email: string, password: string) => {
@@ -785,192 +754,38 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
     [client, startAuthenticatedSession],
   )
 
-  const connect = useCallback(async () => {
-    if (!session) {
-      showNotice.error('请先登录')
-      throw new Error('请先登录')
-    }
-
-    setConnection({ status: 'connecting', message: '正在校验订阅与节点' })
-    setRefreshing(true)
-    try {
-      const snapshot = await loadAccountSnapshot(client, session)
-      applySnapshot(snapshot)
-
-      if (!snapshot.session.subscribeToken) {
-        throw new Error('当前账号没有订阅 token')
-      }
-      if (!snapshot.servers.length) {
-        throw new Error('当前账号没有可用节点，请先购买套餐或联系客服')
-      }
-
-      await loadSubscriptionProfile(client, remote.remoteConfig, snapshot)
-      await restartCoreForXboard()
-
-      setConnection({
-        status: 'connected',
-        message: '已通过权益校验并加载订阅',
-        connectedAt: Date.now(),
-      })
-      showNotice.success('连接已启动')
-    } catch (error) {
-      if (handleAuthExpired(error)) throw error
-      const message = error instanceof Error ? error.message : String(error)
-      setConnection({ status: 'error', message })
-      setLastError(message)
-      showNotice.error(message)
-      throw error
-    } finally {
-      setRefreshing(false)
-    }
-  }, [applySnapshot, client, handleAuthExpired, remote.remoteConfig, session])
-
-  const disconnect = useCallback(async () => {
-    // 必须先确认系统代理/TUN 已关闭再停内核：若代理还开着就停核，
-    // 系统代理会指向已停止的端口，设备立即断网
-    const proxyDisabled = await forceDisableProxy()
-    if (!proxyDisabled) {
-      const message = '关闭系统代理失败，已取消断开连接，以免设备断网'
-      showNotice.error(message)
-      throw new Error(message)
-    }
-    await stopCore()
-    setConnection({ status: 'disconnected' })
-    showNotice.info('已断开连接')
-  }, [])
-
   useEffect(() => {
     let cancelled = false
-
-    const initialize = async () => {
-      const storedSession = readXboardSession()
-      const cachedTokensPromise = getCachedXboardSubscriptionTokens().catch(
-        () => [] as string[],
-      )
-
-      // 缓存优先：立即解除整页“正在准备登录环境”遮罩，不再每次启动都被
-      // 远程配置拉取 + 登录态校验阻塞。已登录则用本地缓存会话直接进入界面，
-      // 登录态校验在后台进行；若校验发现 token 失效会自动登出并跳回登录页。
-      setBooting(false)
-      if (!storedSession) {
-        void cachedTokensPromise.then((tokens) => {
-          tokens.forEach((token) =>
-            cachedSubscriptionTokensRef.current.add(token),
-          )
-        })
-      }
-
-      try {
-        const nextRemote = await refreshRemoteConfig(true)
+    const operation = authOperationRef.current
+    const stored = readXboardSession()
+    void refreshRemoteConfig(true)
+      .then((next) => {
         if (cancelled) return
-        const startupClient = buildClient(nextRemote)
-
-        void loadPublicBootstrap(startupClient)
+        const api = buildClient(next)
+        void loadPublicBootstrap(api)
           .then((bootstrap) => {
-            if (cancelled) return
-            setRemote((current) =>
-              current.fetchedAt === nextRemote.fetchedAt
-                ? { ...current, bootstrap }
-                : current,
-            )
+            if (!cancelled)
+              setRemote((prev) =>
+                prev.fetchedAt === next.fetchedAt
+                  ? { ...prev, bootstrap }
+                  : prev,
+              )
           })
           .catch(() => undefined)
-
-        if (storedSession) {
-          const cachedTokens = await cachedTokensPromise
-          cachedTokens.forEach((token) =>
-            cachedSubscriptionTokensRef.current.add(token),
-          )
-          const hasCachedSubscription =
-            Boolean(storedSession.subscribeToken) &&
-            cachedSubscriptionTokensRef.current.has(
-              storedSession.subscribeToken,
-            )
-
-          await startupClient.checkLogin(storedSession.authData)
-          if (cancelled) return
-
-          // 账号信息（套餐/节点/流量）每次启动都刷新，避免误显示“待开通/无节点”。
-          // 仅对“重拉订阅 YAML + 重写 profile + 重载内核”这件重活做 2 小时冷却：
-          // 已有缓存订阅且距上次拉取不足 2 小时时，沿用本地缓存配置，跳过重拉。
-          const lastSyncedAt = readSubscriptionSyncAt()
-          const skipProfilePull =
-            hasCachedSubscription &&
-            lastSyncedAt !== null &&
-            Date.now() - lastSyncedAt < SUBSCRIPTION_SYNC_COOLDOWN_MS
-
-          if (!hasCachedSubscription) {
-            setSubscriptionInitialization({ status: 'loading' })
-          }
-          setBooting(false)
-
-          void (async () => {
-            try {
-              const snapshot = await loadAccountSnapshot(
-                startupClient,
-                storedSession,
-                false,
-              )
-              if (cancelled) return
-              applySnapshot(snapshot)
-              if (!snapshot.servers.length) {
-                setSubscriptionInitialization({ status: 'idle' })
-                return
-              }
-
-              if (skipProfilePull) {
-                // 冷却期内：账号信息已刷新，订阅节点沿用本地缓存，不重拉。
-                cachedSubscriptionTokensRef.current.add(
-                  snapshot.session.subscribeToken,
-                )
-                setSubscriptionInitialization({ status: 'idle' })
-                setLastError(undefined)
-                return
-              }
-
-              await loadSubscriptionProfile(
-                startupClient,
-                nextRemote.remoteConfig,
-                snapshot,
-              )
-              if (!cancelled) {
-                cachedSubscriptionTokensRef.current.add(
-                  snapshot.session.subscribeToken,
-                )
-                setSubscriptionInitialization({ status: 'idle' })
-                setLastError(undefined)
-              }
-            } catch (syncError) {
-              if (cancelled || handleAuthExpired(syncError)) return
-              const message =
-                syncError instanceof Error
-                  ? syncError.message
-                  : String(syncError)
-              setLastError(message)
-              if (!hasCachedSubscription) {
-                setSubscriptionInitialization({
-                  status: 'error',
-                  message,
-                })
-              }
-            }
-          })()
+        if (stored && operation === authOperationRef.current) {
+          void syncAccount(api, stored, next.remoteConfig, 'startup')
         }
-      } catch (error) {
-        if (!cancelled && handleAuthExpired(error)) return
-        const message = error instanceof Error ? error.message : String(error)
-        if (!cancelled) setLastError(message)
-      } finally {
-        if (!cancelled) setBooting(false)
-      }
-    }
-
-    void initialize()
-
+      })
+      .catch(() => {
+        if (!cancelled && stored && operation === authOperationRef.current) {
+          setRefreshing(false)
+          setLastError('暂时无法连接服务，请检查网络后重试')
+        }
+      })
     return () => {
       cancelled = true
     }
-  }, [applySnapshot, handleAuthExpired, refreshRemoteConfig])
+  }, [refreshRemoteConfig, syncAccount])
 
   const value = useMemo(
     () => ({
@@ -983,10 +798,13 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
       appConfig,
       notices,
       resourceCache,
-      booting,
+      booting: false,
       refreshing,
       accountHydrated,
-      connection,
+      profileReady,
+      payment,
+      beginPayment,
+      manageOrder,
       lastError,
       offlineMode,
       enterOfflineMode,
@@ -1002,17 +820,15 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
       login,
       register,
       logout,
-      connect,
-      disconnect,
     }),
     [
       accountHydrated,
       appConfig,
-      booting,
       client,
-      connect,
-      connection,
-      disconnect,
+      profileReady,
+      payment,
+      beginPayment,
+      manageOrder,
       enterOfflineMode,
       exitOfflineMode,
       lastError,
@@ -1041,59 +857,7 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
 
   return (
     <XboardContext value={value}>
-      {children}
-      {subscriptionInitialization.status !== 'idle' && (
-        <Box
-          sx={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: (theme) => theme.zIndex.modal + 10,
-            display: 'grid',
-            placeItems: 'center',
-            bgcolor: 'background.default',
-            p: 3,
-          }}
-          data-tauri-drag-region="true"
-        >
-          <Stack
-            spacing={2}
-            sx={{ width: '100%', maxWidth: 420, alignItems: 'center' }}
-          >
-            {subscriptionInitialization.status === 'loading' ? (
-              <>
-                <CircularProgress size={34} />
-                <Typography variant="h6" sx={{ fontWeight: 800 }}>
-                  首次启动初始化中
-                </Typography>
-                <Typography color="text.secondary" sx={{ textAlign: 'center' }}>
-                  正在拉取并校验订阅配置，请稍候
-                </Typography>
-              </>
-            ) : (
-              <>
-                <Typography variant="h6" sx={{ fontWeight: 800 }}>
-                  首次启动初始化未完成
-                </Typography>
-                <Alert severity="error" sx={{ width: '100%' }}>
-                  {subscriptionInitialization.message ||
-                    '订阅初始化失败，请检查网络后重试。'}
-                </Alert>
-                <Stack direction="row" spacing={1.5}>
-                  <Button
-                    variant="contained"
-                    onClick={() => void retrySubscriptionInitialization()}
-                  >
-                    重新初始化
-                  </Button>
-                  <Button variant="outlined" onClick={() => void logout()}>
-                    退出登录
-                  </Button>
-                </Stack>
-              </>
-            )}
-          </Stack>
-        </Box>
-      )}
+      <DelayDisplayContext value={delayDisplay}>{children}</DelayDisplayContext>
     </XboardContext>
   )
 }

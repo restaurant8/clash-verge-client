@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useReducer, useRef } from 'react'
 
 import { useRuntimeConfig } from '@/hooks/use-clash'
 import { useVerge } from '@/hooks/use-verge'
 import { useAppRefreshers, useProxiesData } from '@/providers/app-data-context'
-import delayManager from '@/services/delay'
-import { debugLog } from '@/utils/debug'
+import { useDelayDisplay } from '@/providers/delay-display-context'
+import delayManager, { type DelaySorter } from '@/services/delay'
 
 import { filterSort } from './use-filter-sort'
 import {
@@ -74,6 +74,8 @@ type GroupCache = {
   headState: HeadState
   col: number
   latencyTimeout: number | undefined
+  sortByDelay: DelaySorter
+  delayRevision: number
   items: IRenderItem[]
 }
 
@@ -89,7 +91,9 @@ const DEFAULT_OPEN_STATE: HeadState = {
 }
 
 const normalizeGroupType = (value: unknown) =>
-  String(value ?? '').replace(/[-_\s]/g, '').toLowerCase()
+  String(value ?? '')
+    .replace(/[-_\s]/g, '')
+    .toLowerCase()
 
 // 优化列布局计算
 const calculateColumns = (width: number, configCol: number): number => {
@@ -127,6 +131,24 @@ export const useRenderList = (
   const { verge } = useVerge()
   const { width } = useWindowWidth()
   const [headStates, setHeadState] = useHeadStateNew()
+  const { sortByDelay } = useDelayDisplay()
+  const [delayRevisions, refreshOrder] = useReducer(
+    (previous: Map<string, number>, group: string) =>
+      new Map(previous).set(group, (previous.get(group) ?? 0) + 1),
+    new Map<string, number>(),
+  )
+  useEffect(() => {
+    // A single-node check only changes the delay cache. Refresh the affected
+    // sorted group after the check finishes, without fetching all nodes again.
+    const sorted = Object.keys(headStates).filter(
+      (name) => headStates[name].sortType === 1,
+    )
+    for (const name of sorted)
+      delayManager.setGroupListener(name, () => refreshOrder(name))
+    return () => {
+      for (const name of sorted) delayManager.removeGroupListener(name)
+    }
+  }, [headStates])
   const latencyTimeout = verge?.default_latency_timeout
   const hiddenGroupNames = useMemo(
     () => options.hideGroupNames ?? [],
@@ -147,61 +169,11 @@ export const useRenderList = (
     [width, verge?.proxy_layout_column],
   )
 
-  // 确保代理数据加载
-  useEffect(() => {
-    if (!proxiesData) return
-    const { groups, proxies } = proxiesData
+  // ProxyGroups already polls the shared query. Empty lists are valid while
+  // starting up or when there is no subscription. Do not start another loop.
 
-    if (
-      (mode === 'rule' && !groups.length) ||
-      (mode === 'global' && proxies.length < 2)
-    ) {
-      const handle = setTimeout(() => refreshProxy(), 500)
-      return () => clearTimeout(handle)
-    }
-  }, [proxiesData, mode, refreshProxy])
-
-  // 链式代理模式节点自动计算延迟
-  useEffect(() => {
-    if (!isChainMode || !runtimeConfig) return
-
-    const allProxies: IProxyItem[] = Object.values(
-      (runtimeConfig as any).proxies || {},
-    )
-    if (allProxies.length === 0) return
-
-    // 设置组监听器，当有延迟更新时自动刷新
-    const groupListener = () => {
-      debugLog('[ChainMode] 延迟更新，刷新UI')
-      refreshProxy()
-    }
-
-    delayManager.setGroupListener('chain-mode', groupListener)
-
-    const calculateDelays = async () => {
-      try {
-        const timeout = verge?.default_latency_timeout || 10000
-        const proxyNames = allProxies.map((proxy) => proxy.name)
-
-        debugLog(`[ChainMode] 开始计算 ${proxyNames.length} 个节点的延迟`)
-
-        // 使用 delayManager 计算延迟，每个节点计算完成后会自动触发监听器刷新界面
-        delayManager.checkListDelay(proxyNames, 'chain-mode', timeout)
-      } catch (error) {
-        console.error('Failed to calculate delays for chain mode:', error)
-      }
-    }
-
-    // 延迟执行避免阻塞
-    const handle = setTimeout(calculateDelays, 100)
-
-    return () => {
-      clearTimeout(handle)
-      // 清理组监听器
-      delayManager.removeGroupListener('chain-mode')
-    }
-  }, [isChainMode, runtimeConfig, verge?.default_latency_timeout, refreshProxy])
-
+  // Opening the chain editor is read-only. Only an explicit test should
+  // generate traffic or trigger a latency refresh.
   const groupCacheRef = useRef<Map<string, GroupCache>>(new Map())
   const prevListRef = useRef<IRenderItem[]>([])
 
@@ -225,6 +197,7 @@ export const useRenderList = (
             targetGroup.name,
             '',
             0,
+            sortByDelay,
             latencyTimeout,
           )
 
@@ -260,6 +233,7 @@ export const useRenderList = (
           firstGroup.name,
           '',
           0,
+          sortByDelay,
           latencyTimeout,
         )
 
@@ -423,6 +397,7 @@ export const useRenderList = (
         headStates[group.name] ||
         (group.name === firstGroupName ? DEFAULT_OPEN_STATE : DEFAULT_STATE)
       const cached = cache.get(group.name)
+      const delayRevision = delayRevisions.get(group.name) ?? 0
 
       if (
         cached &&
@@ -430,6 +405,9 @@ export const useRenderList = (
         cached.all === group.all &&
         cached.headState === headState &&
         cached.col === col &&
+        (headState.sortType !== 1 ||
+          (cached.sortByDelay === sortByDelay &&
+            cached.delayRevision === delayRevision)) &&
         cached.latencyTimeout === latencyTimeout
       ) {
         return cached.items
@@ -453,6 +431,7 @@ export const useRenderList = (
           group.name,
           headState.filterText,
           headState.sortType,
+          sortByDelay,
           latencyTimeout,
           {
             matchCase: headState.filterMatchCase,
@@ -507,6 +486,8 @@ export const useRenderList = (
         headState,
         col,
         latencyTimeout,
+        sortByDelay,
+        delayRevision,
         items: ret,
       })
       return ret
@@ -530,6 +511,8 @@ export const useRenderList = (
     runtimeConfig,
     selectedGroup,
     latencyTimeout,
+    sortByDelay,
+    delayRevisions,
     defaultOpenFirst,
     hiddenGroupNames,
     hiddenGroupTypes,

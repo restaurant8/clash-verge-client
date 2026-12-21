@@ -10,6 +10,7 @@ import { useTranslation } from 'react-i18next'
 import { BaseLoading } from '@/components/base'
 import { useIconCache } from '@/hooks/use-icon-cache'
 import { useListen } from '@/hooks/use-listen'
+import { useDelayDisplay } from '@/providers/delay-display-context'
 import { cmdTestDelay } from '@/services/cmds'
 import delayManager from '@/services/delay'
 import { showNotice } from '@/services/notice-service'
@@ -45,6 +46,7 @@ export const TestItem = ({
   const [anchorEl, setAnchorEl] = useState<any>(null)
   const [position, setPosition] = useState({ left: 0, top: 0 })
   const [delay, setDelay] = useState(-1)
+  const { formatDelay } = useDelayDisplay()
   const { uid, name, icon, url } = itemData
   const iconCachePath = useIconCache({ icon, cacheKey: uid })
   const { addListener } = useListen()
@@ -189,12 +191,14 @@ export const TestItem = ({
               }}
               sx={({ palette }) => ({
                 color: delayManager.formatDelayColor(delay),
+                whiteSpace: 'nowrap',
+                textTransform: 'none',
                 ':hover': {
                   bgcolor: alpha(palette.primary.main, 0.15),
                 },
               })}
             >
-              {delayManager.formatDelay(delay)}
+              {formatDelay(delay)}
             </Widget>
           )}
         </Box>

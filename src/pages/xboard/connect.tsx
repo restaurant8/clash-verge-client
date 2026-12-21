@@ -34,16 +34,10 @@ import brandLogo from '@/assets/image/muacloud-icon.png'
 import { ClashModeCard } from '@/components/home/clash-mode-card'
 import { EnhancedCard } from '@/components/home/enhanced-card'
 import { ProxyTunCard } from '@/components/home/proxy-tun-card'
+import { Dashboard } from '@/components/xboard/dashboard'
 import { XboardPage } from '@/components/xboard/xboard-page'
-import {
-  XboardActionButton,
-  XboardMetric,
-  XboardPanel,
-  XboardStatusChip,
-  XboardTrafficBar,
-} from '@/components/xboard/xboard-primitives'
+import { XboardActionButton } from '@/components/xboard/xboard-primitives'
 import { useXboard } from '@/providers/xboard-context'
-import { formatBytes, formatDateTime } from '@/services/xboard/format'
 import {
   clearRememberedLogin,
   readRememberedLogin,
@@ -686,6 +680,14 @@ const AuthPanel = () => {
   const [showPassword, setShowPassword] = useState(false)
   const [loadingRemembered, setLoadingRemembered] = useState(true)
   const [verificationSent, setVerificationSent] = useState(false)
+  const [retryAfter, setRetryAfter] = useState(0)
+  const [clock, setClock] = useState(Date.now)
+  const secondsLeft = Math.max(0, Math.ceil((retryAfter - clock) / 1000))
+  useEffect(() => {
+    if (!retryAfter || !secondsLeft) return
+    const timer = window.setTimeout(() => setClock(Date.now()), 1000)
+    return () => window.clearTimeout(timer)
+  }, [retryAfter, secondsLeft])
   const [captchaToken, setCaptchaToken] = useState('')
   const [captchaResetKey, setCaptchaResetKey] = useState(0)
 
@@ -845,6 +847,8 @@ const AuthPanel = () => {
         ...captchaPayload(authSettings, captchaToken),
       })
       setVerificationSent(true)
+      setClock(Date.now())
+      setRetryAfter(Date.now() + 60000)
       setSuccess(responseMessage(response, '验证码已发送，请查看邮箱'))
       if (captchaVisible) {
         setCaptchaToken('')
@@ -994,7 +998,9 @@ const AuthPanel = () => {
         display: 'flex',
         alignItems: 'flex-start',
         justifyContent: 'center',
-        pt: { xs: 4, sm: 5 },
+        pt: { xs: 3, sm: 4 },
+        backgroundImage:
+          'radial-gradient(ellipse at top left,rgba(33,152,121,.08),transparent 52%)',
         px: { xs: 2, md: 3 },
         pb: 2,
         bgcolor: 'background.paper',
@@ -1044,14 +1050,14 @@ const AuthPanel = () => {
               height: 48,
               borderRadius: 1,
               objectFit: 'cover',
-              boxShadow: '0 12px 28px rgba(21, 148, 102, 0.18)',
+              boxShadow: '0 5px 14px rgba(25, 100, 77, 0.12)',
             }}
           />
           <Box sx={{ minWidth: 0, py: 0.25 }}>
             <Typography
               sx={{
                 fontSize: 22,
-                fontWeight: 900,
+                fontWeight: 650,
                 lineHeight: 1.18,
                 letterSpacing: 0,
                 overflow: 'visible',
@@ -1062,7 +1068,7 @@ const AuthPanel = () => {
           </Box>
         </Stack>
 
-        <Typography variant="h5" sx={{ mt: 3, fontWeight: 900 }}>
+        <Typography variant="h5" sx={{ mt: 3, fontWeight: 650 }}>
           {modeTitle}
         </Typography>
         <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
@@ -1096,7 +1102,15 @@ const AuthPanel = () => {
           />
         </Tabs>
 
-        <Stack spacing={1.5} sx={{ mt: 2 }}>
+        <Stack
+          component="form"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (canSubmit) void submit()
+          }}
+          spacing={1.5}
+          sx={{ mt: 2 }}
+        >
           {error && <Alert severity="error">{error}</Alert>}
           {success && <Alert severity="success">{success}</Alert>}
           {!authSettings.registerEnabled && (
@@ -1233,6 +1247,7 @@ const AuthPanel = () => {
                 disabled={
                   !normalizedEmail ||
                   Boolean(emailValidationMessage) ||
+                  secondsLeft > 0 ||
                   sendingCode ||
                   submitting ||
                   refreshing ||
@@ -1246,7 +1261,11 @@ const AuthPanel = () => {
                   flexShrink: 0,
                 }}
               >
-                {verificationSent ? '重新发送' : '发送验证码'}
+                {secondsLeft
+                  ? secondsLeft + ' 秒后重发'
+                  : verificationSent
+                    ? '重新发送'
+                    : '发送验证码'}
               </Button>
             </Stack>
           )}
@@ -1263,7 +1282,7 @@ const AuthPanel = () => {
                 )
               }
               disabled={!canSubmit}
-              onClick={() => void submit()}
+              type="submit"
             >
               {submitLabel}
             </XboardActionButton>
@@ -1275,7 +1294,7 @@ const AuthPanel = () => {
             onClick={enterOfflineMode}
             sx={{ alignSelf: 'center', color: 'text.secondary' }}
           >
-            无法登录？进入离线模式（使用本地订阅）
+            使用本地订阅（离线模式）
           </Button>
         </Stack>
       </Box>
@@ -1289,8 +1308,8 @@ const OfflineConnectPanel = () => {
 
   return (
     <XboardPage
-      title="离线模式"
-      subtitle="不登录账号，直接使用本地订阅联网"
+      title="本地订阅"
+      subtitle="无需登录，使用你自己导入的订阅"
       action={
         <Button
           variant="outlined"
@@ -1303,7 +1322,7 @@ const OfflineConnectPanel = () => {
     >
       <Stack spacing={2}>
         <Alert severity="info">
-          离线模式不校验账号权益，直接使用本地已导入的订阅配置。请先在「订阅」页导入并启用订阅，再在「代理」页选择节点；登录成功后会自动恢复账号订阅模式。
+          先在「订阅」页导入并启用订阅，再到「代理」页选择节点。登录后会自动切回账户订阅。
         </Alert>
 
         <Grid container spacing={1.5}>
@@ -1344,21 +1363,7 @@ const OfflineConnectPanel = () => {
 }
 
 const ConnectPage = () => {
-  const navigate = useNavigate()
-  const {
-    session,
-    userInfo,
-    subscribeInfo,
-    servers,
-    booting,
-    connection,
-    accountHydrated,
-    offlineMode,
-  } = useXboard()
-
-  const used = Number(subscribeInfo?.u ?? 0) + Number(subscribeInfo?.d ?? 0)
-  const total = Number(subscribeInfo?.transfer_enable ?? 0)
-  const hasServers = servers.length > 0
+  const { booting, session, offlineMode } = useXboard()
 
   if (booting) {
     return (
@@ -1387,115 +1392,7 @@ const ConnectPage = () => {
 
   if (!session) return offlineMode ? <OfflineConnectPanel /> : <AuthPanel />
 
-  return (
-    <XboardPage title="系统-网卡双代理" subtitle="真全局">
-      <Stack spacing={2}>
-        {connection.status === 'error' && connection.message && (
-          <Alert severity="error">{connection.message}</Alert>
-        )}
-        {/* 远程账号信息未落地前不显示"无节点"告警，避免启动时误报 */}
-        {accountHydrated && !hasServers && (
-          <Alert
-            severity="warning"
-            action={
-              <Button
-                color="inherit"
-                size="small"
-                onClick={() => navigate('/plans')}
-              >
-                套餐
-              </Button>
-            }
-          >
-            当前账户暂无可用节点，连接前需要开通或续费套餐。
-          </Alert>
-        )}
-
-        <Grid container spacing={1.5}>
-          <Grid size={{ xs: 12, md: 6 }}>
-            <EnhancedCard
-              title="网络设置"
-              icon={<DnsOutlined />}
-              iconColor="primary"
-            >
-              <ProxyTunCard />
-            </EnhancedCard>
-          </Grid>
-          <Grid size={{ xs: 12, md: 6 }}>
-            <EnhancedCard
-              title="代理模式"
-              icon={<RouterOutlined />}
-              iconColor="info"
-            >
-              <ClashModeCard showCurrentNodeSelector />
-            </EnhancedCard>
-          </Grid>
-        </Grid>
-
-        <Grid container spacing={1.5}>
-          <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-            <XboardMetric label="已用流量" value={formatBytes(used)} />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-            <XboardMetric label="总流量" value={formatBytes(total)} />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-            <XboardMetric
-              label="到期时间"
-              value={formatDateTime(subscribeInfo?.expired_at)}
-            />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-            <XboardMetric label="可用节点" value={servers.length} />
-          </Grid>
-        </Grid>
-
-        <XboardPanel
-          title="账户摘要"
-          action={
-            <XboardStatusChip
-              status={
-                subscribeInfo?.expired_at
-                  ? 'success'
-                  : accountHydrated
-                    ? 'warning'
-                    : 'default'
-              }
-              label={
-                subscribeInfo?.expired_at
-                  ? '权益有效'
-                  : accountHydrated
-                    ? '待开通'
-                    : '同步中'
-              }
-            />
-          }
-          sx={{ p: 2.25 }}
-        >
-          <Stack spacing={1.5}>
-            <Box sx={{ minWidth: 0 }}>
-              <Typography
-                sx={{
-                  maxWidth: '100%',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  fontWeight: 900,
-                }}
-              >
-                {userInfo?.email ?? session.email ?? '已登录账户'}
-              </Typography>
-              <Typography variant="body2" color="text.secondary">
-                {subscribeInfo?.plan?.name ??
-                  (accountHydrated ? '未开通套餐' : '账号信息同步中…')}
-              </Typography>
-            </Box>
-            <XboardTrafficBar used={used} total={total} />
-          </Stack>
-        </XboardPanel>
-      </Stack>
-    </XboardPage>
-  )
+  return <Dashboard />
 }
 
 export default ConnectPage

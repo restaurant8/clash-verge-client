@@ -164,6 +164,17 @@ export const useCustomTheme = () => {
         },
         palette: {
           mode,
+          divider: mode === 'light' ? '#e1e9e6' : '#304043',
+          action: {
+            selected: alpha(
+              setting.primary_color || dt.primary_color,
+              mode === 'light' ? 0.075 : 0.16,
+            ),
+            hover:
+              mode === 'light'
+                ? 'rgba(20,50,42,0.04)'
+                : 'rgba(240,255,250,0.055)',
+          },
           primary: { main: setting.primary_color || dt.primary_color },
           secondary: { main: setting.secondary_color || dt.secondary_color },
           info: { main: setting.info_color || dt.info_color },
@@ -175,12 +186,58 @@ export const useCustomTheme = () => {
             secondary: setting.secondary_text || dt.secondary_text,
           },
           background: {
-            paper: dt.background_color,
+            paper: mode === 'light' ? '#ffffff' : dt.background_color,
             default: dt.background_color,
           },
         },
         shadows: Array(25).fill('none') as Shadows,
+        components: {
+          MuiButton: {
+            defaultProps: { disableElevation: true },
+            styleOverrides: {
+              root: {
+                borderRadius: 8,
+                fontWeight: 550,
+                textTransform: 'none',
+                letterSpacing: 0,
+                whiteSpace: 'nowrap',
+              },
+              outlined: {
+                borderColor: mode === 'light' ? '#d4dfdc' : '#405050',
+              },
+              sizeMedium: { minHeight: 36, fontSize: 13.5 },
+              sizeSmall: { fontSize: 13 },
+            },
+          },
+          MuiOutlinedInput: {
+            styleOverrides: {
+              root: {
+                borderRadius: 8,
+                fontSize: 14,
+                background: mode === 'light' ? '#fff' : '#192528',
+              },
+              notchedOutline: {
+                borderColor: mode === 'light' ? '#d3dddb' : '#405050',
+              },
+            },
+          },
+          MuiInputLabel: { styleOverrides: { root: { fontSize: 14 } } },
+          MuiAlert: {
+            styleOverrides: { root: { borderRadius: 9, alignItems: 'center' } },
+          },
+          MuiTab: {
+            styleOverrides: {
+              root: { fontWeight: 550, textTransform: 'none', minHeight: 44 },
+            },
+          },
+          MuiTooltip: { styleOverrides: { tooltip: { fontSize: 12 } } },
+          MuiChip: { styleOverrides: { root: { borderRadius: 6 } } },
+        },
         typography: {
+          h5: { fontWeight: 650, fontSize: 22, letterSpacing: '-0.025em' },
+          subtitle1: { fontSize: 15, lineHeight: 1.45 },
+          body2: { fontSize: 13.5, lineHeight: 1.55 },
+          caption: { fontSize: 12.5, lineHeight: 1.55 },
           fontFamily: setting.font_family
             ? `${setting.font_family}, ${dt.font_family}`
             : dt.font_family,
@@ -202,7 +259,7 @@ export const useCustomTheme = () => {
           success: { main: dt.success_color },
           text: { primary: dt.primary_text, secondary: dt.secondary_text },
           background: {
-            paper: dt.background_color,
+            paper: mode === 'light' ? '#ffffff' : dt.background_color,
             default: dt.background_color,
           },
         },
@@ -212,16 +269,16 @@ export const useCustomTheme = () => {
 
     const rootEle = document.documentElement
     if (rootEle) {
-      const backgroundColor = mode === 'light' ? '#ECECEC' : dt.background_color
+      const backgroundColor = mode === 'light' ? '#f5f8f7' : dt.background_color
       const selectColor = mode === 'light' ? '#f5f5f5' : '#3E3E3E'
       const scrollColor = mode === 'light' ? '#90939980' : '#555555'
       const dividerColor =
         mode === 'light' ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.06)'
-      const layoutBackgroundColor = mode === 'light' ? '#f8fbf9' : '#1E1F27'
-      const pageBackgroundColor = mode === 'light' ? '#f3f5f4' : '#1E1F27'
+      const layoutBackgroundColor = mode === 'light' ? '#f5f8f7' : '#111a1d'
+      const pageBackgroundColor = mode === 'light' ? '#f5f8f7' : '#111a1d'
       const surfaceColor = mode === 'light' ? '#ffffff' : dt.background_color
       const panelBorderColor =
-        mode === 'light' ? '#dfe5e2' : 'rgba(255, 255, 255, 0.1)'
+        mode === 'light' ? '#dee7e4' : 'rgba(255, 255, 255, 0.1)'
       const emptyBorderColor =
         mode === 'light' ? '#d8e0dc' : 'rgba(255, 255, 255, 0.16)'
       const panelShadow =
@@ -324,20 +381,13 @@ export const useCustomTheme = () => {
           }
         }
 
-        /* 修复可能的白色边框 */
-        .MuiPaper-root {
-          border-color: var(--window-border-color) !important;
+        :focus-visible {
+          outline: 2px solid var(--primary-main);
+          outline-offset: 2px;
         }
-
-        /* 确保模态框和对话框也使用暗色主题 */
         .MuiDialog-paper {
-          background-color: ${mode === 'light' ? '#ffffff' : '#2E303D'} !important;
-        }
-
-        /* 移除可能的白色点或线条 */
-        * {
-          outline: none !important;
-          box-shadow: none !important;
+          border-radius: 16px;
+          box-shadow: 0 18px 54px rgba(5, 16, 42, .17);
         }
       `
 

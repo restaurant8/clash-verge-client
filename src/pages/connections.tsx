@@ -15,6 +15,7 @@ import {
   Zoom,
 } from '@mui/material'
 import { useLockFn } from 'ahooks'
+import { useLocalStorage } from 'foxact/use-local-storage'
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { closeAllConnections } from 'tauri-plugin-mihomo-api'
@@ -86,7 +87,13 @@ const ConnectionsPage = () => {
     () => () => true,
   )
   const [hasSearch, setHasSearch] = useState(false)
-  const [curOrderOpt, setCurOrderOpt] = useState<OrderKey>('default')
+  const [savedOrder, setCurOrderOpt] = useLocalStorage<OrderKey>(
+    'connections-list-sort',
+    'default',
+  )
+  const curOrderOpt = ORDER_OPTIONS.some((option) => option.id === savedOrder)
+    ? savedOrder
+    : 'default'
   const [connectionsType, setConnectionsType] = useState<'active' | 'closed'>(
     'active',
   )
@@ -117,9 +124,14 @@ const ConnectionsPage = () => {
     if (!hasSearch) return orderFunc([...selectedConnections])
 
     const matchConns = selectedConnections.filter((conn) => {
-      const { host, destinationIP, process } = conn.metadata
+      const { host, destinationIP, process, network, type } = conn.metadata
       return (
-        match(host || '') || match(destinationIP || '') || match(process || '')
+        match(host || '') ||
+        match(destinationIP || '') ||
+        match(process || '') ||
+        match(network || '') ||
+        match(type || '') ||
+        conn.chains?.some((name) => match(name))
       )
     })
 

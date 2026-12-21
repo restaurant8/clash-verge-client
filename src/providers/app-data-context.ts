@@ -1,4 +1,4 @@
-import { Context, createContext, use } from 'react'
+import { Context, createContext, use, useEffect } from 'react'
 import {
   BaseConfig,
   ProxyProvider,
@@ -70,6 +70,7 @@ export interface CoreDataStatusContextType {
 }
 
 export interface RefreshersContextType {
+  watchProxyView: () => () => void
   refreshProxy: () => Promise<any>
   refreshClashConfig: () => Promise<any>
   refreshRules: () => Promise<any>
@@ -131,6 +132,26 @@ export const useUptimeData = (): UptimeContextType =>
 
 export const useAppRefreshers = (): RefreshersContextType =>
   useCtx(RefreshersContext, 'useAppRefreshers')
+
+export function useLiveProxyView(mode: 'list' | 'startup' | false = 'list') {
+  const { watchProxyView } = useAppRefreshers()
+  useEffect(() => {
+    if (!mode) return
+    const stop = watchProxyView()
+    if (mode === 'list') return stop
+    // A manual-only profile may never produce a sample. Bound the wait on
+    // the home screen, where no list is open.
+    let waiting = true
+    const timer = window.setTimeout(() => {
+      waiting = false
+      stop()
+    }, 15000)
+    return () => {
+      window.clearTimeout(timer)
+      if (waiting) stop()
+    }
+  }, [mode, watchProxyView])
+}
 
 export const useCoreDataStatus = (): CoreDataStatusContextType =>
   useCtx(CoreDataStatusContext, 'useCoreDataStatus')

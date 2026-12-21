@@ -245,6 +245,14 @@ async function getLatestAlphaVersion() {
 }
 
 async function getLatestReleaseVersion() {
+  // Keep desktop builds aligned with Verge 2.6.0. Opt into newer releases explicitly.
+  const requested = process.env.MIHOMO_VERSION || 'v1.19.35'
+  if (requested !== 'latest') {
+    if (!/^v\d+\.\d+\.\d+$/.test(requested))
+      throw new Error('Invalid MIHOMO_VERSION')
+    META_VERSION = requested
+    return
+  }
   if (!FORCE) {
     const cached = await getCachedVersion('META_VERSION')
     if (cached) {
@@ -308,6 +316,7 @@ function clashMeta() {
   const urlExt = isWin ? 'zip' : 'gz'
   return {
     name: 'muacloud-mihomo',
+    version: META_VERSION,
     targetFile: `muacloud-mihomo-${SIDECAR_HOST}${isWin ? '.exe' : ''}`,
     exeFile: `${name}${isWin ? '.exe' : ''}`,
     zipFile: `${name}-${META_VERSION}.${urlExt}`,
@@ -369,14 +378,22 @@ async function downloadFile(url, outPath) {
 // =======================
 async function resolveSidecar(binInfo) {
   const { name, targetFile, zipFile, exeFile, downloadURL } = binInfo
-  const sidecarPath = path.join(SIDECAR_DIR, targetFile)
+  const destination = path.join(SIDECAR_DIR, targetFile)
+  const marker = path.join(TEMP_DIR, targetFile + '.version')
+  const installed = await fsp.readFile(marker, 'utf8').catch(() => '')
   await fsp.mkdir(SIDECAR_DIR, { recursive: true })
 
-  if (!FORCE && fs.existsSync(sidecarPath)) {
+  if (
+    !FORCE &&
+    fs.existsSync(destination) &&
+    (!binInfo.version || installed === binInfo.version)
+  ) {
     log_success(`"${name}" already exists, skipping download`)
     return
   }
 
+  // Keep the existing core intact if fetching or extraction fails.
+  const sidecarPath = destination + '.partial'
   const tempDir = path.join(TEMP_DIR, name)
   const tempZip = path.join(tempDir, zipFile)
   const tempExe = path.join(tempDir, exeFile)
@@ -450,8 +467,10 @@ async function resolveSidecar(binInfo) {
       })
       log_success(`gz binary processed: "${name}"`)
     }
+    await fsp.rename(sidecarPath, destination)
+    if (binInfo.version) await fsp.writeFile(marker, binInfo.version)
   } catch (err) {
-    await fsp.rm(sidecarPath, { recursive: true, force: true })
+    await fsp.rm(sidecarPath, { force: true })
     throw err
   } finally {
     await fsp.rm(tempDir, { recursive: true, force: true })

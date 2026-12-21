@@ -1,3 +1,4 @@
+use crate::core::handle::Handle;
 use crate::utils::dirs::{self, PathBufExec as _};
 use anyhow::{Result, anyhow};
 use clash_verge_logging::{Type, logging};
@@ -5,6 +6,8 @@ use std::fs;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use tauri::Manager as _;
+use tauri_plugin_autostart::AutoLaunchManager;
 use windows::Win32::Globalization::{GetACP, GetOEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -330,6 +333,17 @@ pub async fn set_auto_launch(is_enable: bool, is_admin: bool) -> Result<()> {
         logging!(warn, Type::Setup, "Failed to cleanup legacy startup shortcuts: {}", err);
     }
 
+    let app = Handle::app_handle();
+    let user_start = app.try_state::<AutoLaunchManager>();
+    if let Some(start) = &user_start
+        && start.is_enabled()?
+    {
+        if is_enable && !is_admin && !is_auto_launch_enabled()? {
+            return Ok(());
+        }
+        start.disable()?;
+    }
+
     if is_enable {
         if is_admin {
             create_task(target)?;
@@ -343,7 +357,21 @@ pub async fn set_auto_launch(is_enable: bool, is_admin: bool) -> Result<()> {
                     "admin auto-launch task exists; run the app as administrator to remove it before creating a user task"
                 ));
             }
-            create_task(target)?;
+            if let Err(err) = create_task(target) {
+                // Only fall back for an explicit per-user launch request, with no existing task.
+                let Some(start) = &user_start else {
+                    return Err(err);
+                };
+                if is_auto_launch_enabled()? {
+                    return Err(err);
+                }
+                logging!(
+                    warn,
+                    Type::Setup,
+                    "Could not register user task, using Windows per-user startup: {err}"
+                );
+                start.enable()?;
+            }
         }
         return Ok(());
     }

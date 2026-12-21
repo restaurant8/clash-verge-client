@@ -18,4 +18,4 @@ pnpm tauri build
 
 The project release workflow is `.github/workflows/muacloud-release-desktop.yml`.
 
-It builds Windows and macOS desktop artifacts and uploads them to a GitHub draft Release. Optional Telegram upload support is intentionally disabled by default.
+A version tag builds Windows x64 and both macOS architectures. After validating the installers and signed update packages, the workflow publishes the complete release in `restaurant8/muacloud-client-releases`. Manual runs can disable signing for a build without publication. Telegram upload is disabled by default.

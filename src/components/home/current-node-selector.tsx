@@ -37,10 +37,10 @@ export const CurrentNodeSelector = ({ ready = true }: { ready?: boolean }) => {
   const name =
     mode === 'direct'
       ? '直连模式'
-      : pending
-        ? '正在加载节点…'
-        : !ready
-          ? '等待订阅同步'
+      : !ready
+        ? '同步账户信息中'
+        : pending
+          ? '正在加载节点…'
           : (current?.name ?? '选择节点')
   return (
     <>
@@ -59,6 +59,7 @@ export const CurrentNodeSelector = ({ ready = true }: { ready?: boolean }) => {
           borderRadius: 2.5,
           bgcolor: 'background.paper',
           textTransform: 'none',
+          '&.Mui-disabled': { color: 'text.secondary' },
         }}
       >
         <PublicRounded color="primary" />
@@ -87,7 +88,7 @@ export const CurrentNodeSelector = ({ ready = true }: { ready?: boolean }) => {
             {latencyLabel(delay, timeout, current)}
           </Typography>
         )}
-        <ChevronRightRounded color="action" />
+        {available && <ChevronRightRounded color="action" />}
       </Button>
       {open && available && (
         <Dialog

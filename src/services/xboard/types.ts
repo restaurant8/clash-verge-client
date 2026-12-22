@@ -25,6 +25,7 @@ export interface XboardRemoteConfig extends XboardRecord {
   plan_default_periods: string
   discount_delay_seconds: number
   delay_display_scale: number
+  ai_excluded_regions: string
   version: string
   update_notes: string
   force_update: boolean

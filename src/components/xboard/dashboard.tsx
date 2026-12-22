@@ -21,12 +21,14 @@ import { useLockFn } from 'ahooks'
 import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router'
 
+import { AiModeSwitch } from '@/components/home/ai-mode-switch'
 import { ClashModeCard } from '@/components/home/clash-mode-card'
 import { CurrentNodeSelector } from '@/components/home/current-node-selector'
 import { ProxyTunCard } from '@/components/home/proxy-tun-card'
 import { useNodeGroups } from '@/hooks/use-node-groups'
 import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useVerge } from '@/hooks/use-verge'
+import { useAiMode } from '@/providers/ai-mode-context'
 import {
   useAppRefreshers,
   useClashConfigData,
@@ -175,6 +177,7 @@ export function Dashboard() {
     refreshing,
   } = useXboard()
   const { mode, group, pending } = useNodeGroups()
+  const ai = useAiMode()
   const { clashConfig } = useClashConfigData()
   const { indicator, configState, invalidateProxyState, toggleSystemProxy } =
     useSystemProxyState()
@@ -208,7 +211,7 @@ export function Dashboard() {
           setSettings(true)
           return
         }
-        if (blocked || pending) return
+        if (blocked || pending || !ai.ready) return
         await enableIfFree(toggleSystemProxy)
       }
     } catch (error) {
@@ -297,6 +300,19 @@ export function Dashboard() {
           {alert}
         </Alert>
       )}
+      {!alert && ai.message && (
+        <Alert
+          severity="warning"
+          action={
+            <Button size="small" onClick={ai.retry}>
+              重试
+            </Button>
+          }
+        >
+          {ai.message}
+          {enabled ? '。当前连接保持不变' : ''}
+        </Alert>
+      )}
       <Box
         sx={{
           flex: 1,
@@ -350,61 +366,77 @@ export function Dashboard() {
               '同步后即可使用'
             ) : loading ? (
               '加载完成后即可连接'
+            ) : ai.enabled && mode !== 'direct' && !ai.ready ? (
+              ai.message ? (
+                'AI 模式暂不可用'
+              ) : (
+                '正在筛选 AI 节点…'
+              )
             ) : group?.now ? (
               '点击下方按钮开始使用'
             ) : (
               '可在节点页查看线路'
             )}
           </Typography>
-          <Button
-            aria-label={action}
-            disabled={busy || (!enabled && (blocked || loading || !verge))}
-            onClick={() => void toggle()}
-            sx={(theme) => {
-              const color = active
-                ? '#087e60'
-                : theme.palette.mode === 'dark'
-                  ? '#2c5860'
-                  : '#193e42'
-              return {
-                my: 4,
-                borderRadius: '50%',
-                height: 128,
-                width: 128,
-                minWidth: 128,
-                flexDirection: 'column',
-                gap: 0.8,
-                bgcolor: color,
-                color: 'white',
-                fontWeight: 600,
-                boxShadow:
-                  '0 0 0 10px ' +
-                  alpha(color, 0.1) +
-                  ',0 0 0 22px ' +
-                  alpha(color, 0.045) +
-                  ',0 12px 32px ' +
-                  alpha(color, 0.24),
-                backgroundImage:
-                  'linear-gradient(145deg, ' +
-                  alpha('#fff', 0.19) +
-                  ',transparent 75%)',
-                transition: theme.transitions.create([
-                  'background-color',
-                  'transform',
-                ]),
-                '&:hover': { bgcolor: color, transform: 'scale(1.04)' },
-                '&:active': { transform: 'scale(.96)' },
-                '&.Mui-disabled': {
-                  bgcolor: 'action.disabledBackground',
-                  color: 'text.secondary',
-                  boxShadow: 'none',
-                },
+          <Stack sx={{ position: 'relative', alignItems: 'center' }}>
+            <Button
+              aria-label={action}
+              disabled={
+                busy ||
+                (!enabled &&
+                  (blocked ||
+                    loading ||
+                    !verge ||
+                    (mode !== 'direct' && !ai.ready)))
               }
-            }}
-          >
-            <PowerSettingsNewRounded sx={{ fontSize: 46 }} />
-            {action}
-          </Button>
+              onClick={() => void toggle()}
+              sx={(theme) => {
+                const color = active
+                  ? '#087e60'
+                  : theme.palette.mode === 'dark'
+                    ? '#2c5860'
+                    : '#193e42'
+                return {
+                  my: 4,
+                  borderRadius: '50%',
+                  height: 128,
+                  width: 128,
+                  minWidth: 128,
+                  flexDirection: 'column',
+                  gap: 0.8,
+                  bgcolor: color,
+                  color: 'white',
+                  fontWeight: 600,
+                  boxShadow:
+                    '0 0 0 10px ' +
+                    alpha(color, 0.1) +
+                    ',0 0 0 22px ' +
+                    alpha(color, 0.045) +
+                    ',0 12px 32px ' +
+                    alpha(color, 0.24),
+                  backgroundImage:
+                    'linear-gradient(145deg, ' +
+                    alpha('#fff', 0.19) +
+                    ',transparent 75%)',
+                  transition: theme.transitions.create([
+                    'background-color',
+                    'transform',
+                  ]),
+                  '&:hover': { bgcolor: color, transform: 'scale(1.04)' },
+                  '&:active': { transform: 'scale(.96)' },
+                  '&.Mui-disabled': {
+                    bgcolor: 'action.disabledBackground',
+                    color: 'text.secondary',
+                    boxShadow: 'none',
+                  },
+                }
+              }}
+            >
+              <PowerSettingsNewRounded sx={{ fontSize: 46 }} />
+              {action}
+            </Button>
+            <AiModeSwitch disabled={busy} />
+          </Stack>
         </Stack>
       </Box>
       <Stack

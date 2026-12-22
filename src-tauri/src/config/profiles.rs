@@ -739,6 +739,40 @@ fn reconcile_selected_nodes(
     plan
 }
 
+// Keep the first (unmeasured) selection consistent with the client ranking.
+pub(crate) fn exit_priority(name: &str) -> u8 {
+    static INFO: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new("剩余流量|流量剩余|流量重置|下次重置|到期时间|过期时间|套餐到期|官网|官方网站|联系客服")
+            .expect("info labels")
+    });
+    static RATE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"高\s*倍\s*率|(?:^|[^0-9.])([0-9]+(?:\.[0-9]+)?)\s*[xX×](?:$|[^a-zA-Z0-9])")
+            .expect("traffic multiplier")
+    });
+    if INFO.is_match(name) {
+        return 2;
+    }
+    let normalized;
+    let label = if name.contains(['Ｘ', 'ｘ', '．']) || name.chars().any(|ch| ('０'..='９').contains(&ch)) {
+        normalized = name
+            .chars()
+            .map(|ch| match ch {
+                '０'..='９' => (b'0' + (ch as u32 - '０' as u32) as u8) as char,
+                'Ｘ' | 'ｘ' => 'x',
+                '．' => '.',
+                _ => ch,
+            })
+            .collect::<std::string::String>();
+        normalized.as_str()
+    } else {
+        name
+    };
+    u8::from(RATE.captures_iter(label).any(|m| {
+        m.get(1)
+            .is_none_or(|rate| rate.as_str().parse::<f64>().is_ok_and(|v| v > 5.0))
+    }))
+}
+
 // A saved choice always wins, including an explicit DIRECT or REJECT.
 fn default_global_target<'a>(snapshot: &'a Proxies, selected: &[PrfSelected]) -> Option<&'a str> {
     if selected
@@ -752,6 +786,7 @@ fn default_global_target<'a>(snapshot: &'a Proxies, selected: &[PrfSelected]) ->
         return None;
     }
     let mut first_node = None;
+    let mut priority = 2;
     for member in global.all.as_deref()? {
         let name = member.as_str();
         if matches!(name, "GLOBAL" | "DIRECT" | "REJECT" | "PASS" | "REJECT-DROP") {
@@ -771,7 +806,13 @@ fn default_global_target<'a>(snapshot: &'a Proxies, selected: &[PrfSelected]) ->
                 continue;
             }
         }
-        first_node.get_or_insert(name);
+        if priority > 0 {
+            let rank = exit_priority(name);
+            if rank < priority {
+                first_node = Some(name);
+                priority = rank;
+            }
+        }
     }
     first_node
 }
@@ -993,6 +1034,25 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use tauri_plugin_mihomo::models::Proxy;
+
+    #[test]
+    fn automatic_start_uses_costly_exits_only_as_backup() {
+        for name in ["日本 [5x]", "日本 2X", "德国 [0.9x]", "日本 12"] {
+            assert_eq!(exit_priority(name), 0, "{name}");
+        }
+        for name in ["高倍率 日本 [1x]", "日本 [5.1x]", "美国 10×", "美国 ９Ｘ"] {
+            assert_eq!(exit_priority(name), 1, "{name}");
+        }
+        let p = proxies(vec![(
+            "GLOBAL",
+            &["DIRECT", "剩余流量", "JP 9x", "JP 2x"],
+            Some("DIRECT"),
+        )]);
+        assert_eq!(default_global_target(&p, &[]), Some("JP 2x"));
+        assert_eq!(default_global_target(&p, &[selected("GLOBAL", "JP 9x")]), None);
+        let fallback = proxies(vec![("GLOBAL", &["DIRECT", "JP 9x"], Some("DIRECT"))]);
+        assert_eq!(default_global_target(&fallback, &[]), Some("JP 9x"));
+    }
 
     #[test]
     fn unpicked_global_prefers_a_visible_group_and_preserves_manual_choices() {

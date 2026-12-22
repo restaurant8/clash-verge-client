@@ -27,6 +27,7 @@ import { delayGroup } from 'tauri-plugin-mihomo-api'
 import { useNodeGroups, groupKey } from '@/hooks/use-node-groups'
 import { useProxySelection } from '@/hooks/use-proxy-selection'
 import { useVerge } from '@/hooks/use-verge'
+import { useAiMode } from '@/providers/ai-mode-context'
 import {
   useAppRefreshers,
   useLiveProxyView,
@@ -69,11 +70,27 @@ function useNames(key: string) {
 export function NodeBrowser({ onSelect }: { onSelect?: () => void }) {
   useLiveProxyView()
   const { groups, group, uid } = useNodeGroups()
+  const { enabled, toggle, busy } = useAiMode()
   const [choice, setChoice] = useState('')
   const selected = groups.find((g) => g.name === choice) ?? group
   if (!selected) return <Typography>当前没有可手动切换的线路</Typography>
   return (
     <Stack spacing={1.5} sx={{ height: '100%', minHeight: 0 }}>
+      {enabled && (
+        <Stack
+          direction="row"
+          spacing={1}
+          sx={{ color: 'primary.main', alignItems: 'center' }}
+        >
+          <AutoAwesomeRounded sx={{ fontSize: 16 }} />
+          <Typography variant="body2" sx={{ flex: 1 }}>
+            AI 模式已开启，仅显示符合条件的节点
+          </Typography>
+          <Button size="small" disabled={busy} onClick={toggle}>
+            关闭 AI 模式
+          </Button>
+        </Stack>
+      )}
       {groups.length > 1 && (
         <TextField
           select
@@ -109,6 +126,8 @@ function GroupList({
   onSelect?: () => void
 }) {
   const { refreshProxy } = useAppRefreshers()
+  const { enabled, eligible, remember, busy } = useAiMode()
+  const accept = enabled ? eligible : isSelectable
   const { latencyLabel, sortByDelay } = useDelayDisplay()
   const { verge } = useVerge()
   const timeout = verge?.default_latency_timeout || 10000
@@ -117,7 +136,7 @@ function GroupList({
   const [query, setQuery] = useState('')
   const search = useDeferredValue(query.trim().toLowerCase())
   const [filter, setFilter] = useState('全部')
-  const [region, setRegion] = useState('')
+  const [preferredRegion, setPreferredRegion] = useState('')
   const [sortOverride, setSortOverride] = useState<boolean>()
   const sort = sortOverride ?? filter !== '最近使用'
   const [testing, setTesting] = useState('')
@@ -148,15 +167,16 @@ function GroupList({
   })
   const switchingRef = useRef('')
   const choose = (name: string) => {
-    if (switching) return
+    if (switching || busy) return
     if (
-      indexed?.group !== group &&
-      !group.all.some((node) => node.name === name)
+      (indexed?.group !== group || enabled) &&
+      !group.all.some((node) => node.name === name && accept(node))
     ) {
       showNotice.info('线路已更新，请重新选择')
       return
     }
     if (name === group.now) {
+      remember(group)
       try {
         localStorage.setItem(groupKey(uid), group.name)
         window.dispatchEvent(new Event('muacloud-group-changed'))
@@ -169,7 +189,8 @@ function GroupList({
     }
     switchingRef.current = name
     setSwitching(name)
-    changeProxy(group.name, name, group.now)
+    remember(group)
+    void changeProxy(group.name, name, group.now, enabled)
   }
   const test = useLockFn(async (name?: string) => {
     setTesting(name || '*')
@@ -205,6 +226,7 @@ function GroupList({
   })
   const [indexed, setIndexed] = useState<{
     group: IProxyGroupItem
+    accept: typeof accept
     rows: NonNullable<Awaited<ReturnType<typeof indexNodes>>>
   }>()
   useEffect(() => {
@@ -213,16 +235,22 @@ function GroupList({
       group,
       (node, name) => delayManager.getDelayFix(node, name),
       controller.signal,
+      accept,
     ).then((rows) => {
-      if (rows && !controller.signal.aborted) setIndexed({ group, rows })
+      if (rows && !controller.signal.aborted)
+        setIndexed({ group, accept, rows })
     })
     return () => controller.abort()
-  }, [group])
-  const rows = useMemo(() => indexed?.rows ?? [], [indexed])
+  }, [group, accept])
+  const rows = useMemo(
+    () => (indexed?.accept === accept ? indexed.rows : []),
+    [indexed, accept],
+  )
   const areas = useMemo(
     () => Array.from(new Set(rows.map((r) => r.region))),
     [rows],
   )
+  const region = areas.includes(preferredRegion) ? preferredRegion : ''
   const saved = useMemo(() => new Set(favorites), [favorites])
   const best = useMemo(() => bestAvailable(rows, timeout), [rows, timeout])
   const auto = rows.find((r) => isAutomatic(r.node.type))
@@ -258,8 +286,8 @@ function GroupList({
   })
   useEffect(() => {
     parentRef.current?.scrollTo(0, 0)
-  }, [filter, region, search, sort])
-  if (!indexed)
+  }, [filter, region, search, sort, accept])
+  if (!indexed || indexed.accept !== accept)
     return (
       <Stack
         role="status"
@@ -304,7 +332,7 @@ function GroupList({
           select
           size="small"
           value={region}
-          onChange={(e) => setRegion(e.target.value)}
+          onChange={(e) => setPreferredRegion(e.target.value)}
           sx={{ minWidth: 124 }}
           slotProps={{
             select: {
@@ -378,7 +406,7 @@ function GroupList({
           }}
           size="small"
           startIcon={<AutoAwesomeRounded />}
-          disabled={!!switching || !!testing}
+          disabled={busy || !!switching || !!testing}
           onClick={() => choose((auto ?? best)!.node.name)}
         >
           <Typography variant="body2" noWrap>
@@ -402,9 +430,11 @@ function GroupList({
       >
         {!shown.length && (
           <Typography color="text.secondary" align="center" sx={{ p: 4 }}>
-            {filter === '收藏' && !query
-              ? '点击节点旁的星标即可收藏'
-              : '没有匹配的节点'}
+            {enabled && !rows.length
+              ? '没有符合条件的节点，请更新节点或关闭 AI 模式'
+              : filter === '收藏' && !query
+                ? '点击节点旁的星标即可收藏'
+                : '没有匹配的节点'}
           </Typography>
         )}
         <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
@@ -438,7 +468,11 @@ function GroupList({
               >
                 <Button
                   color="inherit"
-                  disabled={!!switching}
+                  disabled={
+                    busy ||
+                    !!switching ||
+                    (enabled && (delay === 0 || delay >= timeout))
+                  }
                   aria-pressed={active}
                   onClick={() => choose(node.name)}
                   sx={{

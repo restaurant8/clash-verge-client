@@ -30,9 +30,11 @@ import { delayGroup } from 'tauri-plugin-mihomo-api'
 import { BaseEmpty } from '@/components/base'
 import { useProxySelection } from '@/hooks/use-proxy-selection'
 import { useVerge } from '@/hooks/use-verge'
+import { useAiMode } from '@/providers/ai-mode-context'
 import { useLiveProxyView, useProxiesData } from '@/providers/app-data-context'
 import { updateProxyChainConfigInRuntime } from '@/services/cmds'
 import delayManager from '@/services/delay'
+import { showNotice } from '@/services/notice-service'
 import { debugLog } from '@/utils/debug'
 
 import { ScrollTopButton } from '../layout/scroll-top-button'
@@ -81,6 +83,7 @@ export const ProxyGroups = (props: Props) => {
   } = props
 
   useLiveProxyView()
+  const ai = useAiMode()
 
   const [proxyChain, setProxyChain] = useState<ProxyChainItem[]>(() => {
     try {
@@ -153,7 +156,7 @@ export const ProxyGroups = (props: Props) => {
   )
 
   // 统代理选择
-  const { handleProxyGroupChange } = useProxySelection({
+  const { changeProxy } = useProxySelection({
     onSuccess: () => {
       onProxies()
     },
@@ -388,9 +391,15 @@ export const ProxyGroups = (props: Props) => {
 
       if (!['Selector', 'URLTest', 'Fallback'].includes(group.type)) return
 
-      handleProxyGroupChange(group, proxy)
+      if (ai.busy) return
+      if (ai.enabled && !ai.eligible(proxy)) {
+        showNotice.info('AI 模式下不能选择此节点或策略，请先关闭 AI 模式')
+        return
+      }
+      ai.remember(group)
+      void changeProxy(group.name, proxy.name, group.now, ai.enabled)
     },
-    [handleProxyGroupChange, isChainMode, t],
+    [ai, changeProxy, isChainMode, t],
   )
 
   // 测全部延迟

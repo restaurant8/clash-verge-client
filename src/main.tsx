@@ -10,6 +10,7 @@ import { MihomoWebSocket } from 'tauri-plugin-mihomo-api'
 
 import { BaseErrorBoundary } from './components/base'
 import { router } from './pages/_routers'
+import { AiModeProvider } from './providers/ai-mode-provider'
 import { AppDataProvider } from './providers/app-data-provider'
 import { WindowProvider } from './providers/window'
 import { XboardProvider } from './providers/xboard-provider'
@@ -57,7 +58,9 @@ const initializeApp = (initialThemeMode: 'light' | 'dark') => {
             <WindowProvider>
               <AppDataProvider>
                 <XboardProvider>
-                  <RouterProvider router={router} />
+                  <AiModeProvider>
+                    <RouterProvider router={router} />
+                  </AiModeProvider>
                 </XboardProvider>
               </AppDataProvider>
             </WindowProvider>

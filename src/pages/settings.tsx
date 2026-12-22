@@ -1,8 +1,8 @@
 import {
   Button,
+  Divider,
   FormControlLabel,
   Stack,
-  Switch,
   Tab,
   Tabs,
   Typography,
@@ -10,6 +10,7 @@ import {
 import { useState } from 'react'
 import { useNavigate, useLocation } from 'react-router'
 
+import { Switch } from '@/components/base'
 import SettingClash from '@/components/setting/setting-clash'
 import SettingSystem from '@/components/setting/setting-system'
 import SettingVergeAdvanced from '@/components/setting/setting-verge-advanced'
@@ -17,16 +18,52 @@ import SettingVergeBasic from '@/components/setting/setting-verge-basic'
 import { NetworkDiagnostics } from '@/components/xboard/network-diagnostics'
 import { XboardPage } from '@/components/xboard/xboard-page'
 import { XboardPanel } from '@/components/xboard/xboard-primitives'
+import { useFloatingSupport } from '@/hooks/use-floating-support'
 import { useXboard } from '@/providers/xboard-context'
 import { showNotice } from '@/services/notice-service'
 import { AUTO_CONNECT_KEY } from '@/services/xboard/connection'
+import { supportSite } from '@/services/xboard/support'
 import { XBOARD_CHECK_UPDATE_EVENT } from '@/services/xboard/update'
 import { version } from '@root/package.json'
+
+function PreferenceSwitch({
+  label,
+  hint,
+  checked,
+  onChange,
+}: {
+  label: string
+  hint: string
+  checked: boolean
+  onChange: (checked: boolean) => void
+}) {
+  return (
+    <FormControlLabel
+      disableTypography
+      labelPlacement="start"
+      sx={{ m: 0, gap: 2, justifyContent: 'space-between' }}
+      control={
+        <Switch checked={checked} onChange={(_, value) => onChange(value)} />
+      }
+      label={
+        <Stack component="span" spacing={0.25}>
+          <Typography component="span" variant="body1">
+            {label}
+          </Typography>
+          <Typography component="span" variant="caption" color="text.secondary">
+            {hint}
+          </Typography>
+        </Stack>
+      }
+    />
+  )
+}
 
 const SettingPage = () => {
   const navigate = useNavigate()
   const { pathname, state } = useLocation()
-  const { session } = useXboard()
+  const { session, remote } = useXboard()
+  const [floatingSupport, setFloatingSupport] = useFloatingSupport()
   const [selectedTab, setSelectedTab] = useState(
     pathname === '/advanced' ? 2 : 0,
   )
@@ -52,33 +89,34 @@ const SettingPage = () => {
         {tab === 0 && (
           <>
             {session && (
-              <XboardPanel>
-                <Stack
-                  direction="row"
-                  sx={{ alignItems: 'center', justifyContent: 'space-between' }}
-                >
-                  <FormControlLabel
-                    label="启动后自动连接"
-                    control={
-                      <Switch
-                        checked={auto}
-                        onChange={(_, value) => {
-                          localStorage.setItem(
-                            AUTO_CONNECT_KEY,
-                            value ? '1' : '0',
-                          )
-                          setAuto(value)
-                        }}
-                      />
-                    }
-                  />
-                  <Button onClick={() => navigate('/account')}>
+              <XboardPanel
+                title="常用设置"
+                sx={{ px: 4.5, pb: 3 }}
+                action={
+                  <Button size="small" onClick={() => navigate('/account')}>
                     流量和到期提醒
                   </Button>
+                }
+              >
+                <Stack spacing={1.5} divider={<Divider />}>
+                  <PreferenceSwitch
+                    label="启动后自动连接"
+                    hint="下次启动时，账户与订阅验证通过后自动开启系统代理。发现其他代理时将跳过。"
+                    checked={auto}
+                    onChange={(value) => {
+                      localStorage.setItem(AUTO_CONNECT_KEY, value ? '1' : '0')
+                      setAuto(value)
+                    }}
+                  />
+                  {supportSite(remote) && (
+                    <PreferenceSwitch
+                      label="显示悬浮客服"
+                      hint="隐藏右下角的图标后，仍可从「客服中心」打开在线客服。"
+                      checked={floatingSupport}
+                      onChange={setFloatingSupport}
+                    />
+                  )}
                 </Stack>
-                <Typography variant="caption" color="text.secondary">
-                  下次启动时，账户与订阅验证通过后自动开启系统代理。发现其他代理时将跳过。
-                </Typography>
               </XboardPanel>
             )}
             <XboardPanel>

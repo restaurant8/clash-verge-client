@@ -86,6 +86,8 @@ export function createSupportChat(sdk: () => Crisp, onOpen: () => void) {
   let profile: ReturnType<typeof supportProfile> | undefined
   let ready = false
   let opening = false
+  let opened = false
+  let launcherVisible = true
   let previous = ''
   const push = (...command: unknown[]) => {
     try {
@@ -95,11 +97,16 @@ export function createSupportChat(sdk: () => Crisp, onOpen: () => void) {
       console.warn('[Crisp] 客服操作未完成', command[1])
     }
   }
+  const updateVisibility = () => {
+    if (!ready || !profile) return
+    push('do', launcherVisible || opening || opened ? 'chat:show' : 'chat:hide')
+  }
   const sync = () => {
     if (!ready || !profile) return
     const { email, data } = profile
     if (previous && previous.toLowerCase() !== email.toLowerCase()) {
       ready = false
+      opened = false
       previous = ''
       push('do', 'chat:close')
       push('do', 'chat:hide')
@@ -112,9 +119,10 @@ export function createSupportChat(sdk: () => Crisp, onOpen: () => void) {
       push('set', 'user:nickname', [email])
     }
     push('set', 'session:data', [Object.entries(data)])
-    push('do', 'chat:show')
+    updateVisibility()
     if (opening) {
       opening = false
+      opened = true
       push('do', 'chat:open')
     }
   }
@@ -128,17 +136,33 @@ export function createSupportChat(sdk: () => Crisp, onOpen: () => void) {
       push('do', 'chat:hide')
       push('on', 'session:loaded', loaded)
       push('on', 'chat:opened', () => {
+        if (!launcherVisible && !opened && !opening) {
+          push('do', 'chat:hide')
+          return
+        }
+        opened = true
         sync()
         if (ready) onOpen()
+      })
+      push('on', 'chat:closed', () => {
+        if (!opened) return
+        opened = false
+        if (!launcherVisible) updateVisibility()
       })
       if (sdk().get?.('session:identifier')) loaded()
       return () => {
         ready = false
         opening = false
+        opened = false
         push('off', 'session:loaded')
         push('off', 'chat:opened')
+        push('off', 'chat:closed')
         push('do', 'chat:hide')
       }
+    },
+    setLauncherVisible(visible: boolean) {
+      launcherVisible = visible
+      updateVisibility()
     },
     update(next: ReturnType<typeof supportProfile>) {
       if (profile && next.email !== profile.email && profile.email)

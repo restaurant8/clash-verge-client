@@ -20,7 +20,7 @@ export const useCurrentProxy = () => {
   const { refreshProxy } = useAppRefreshers()
 
   // 获取当前模式
-  const currentMode = clashConfig?.mode?.toLowerCase() || 'rule'
+  const currentMode = clashConfig?.mode?.toLowerCase() || 'global'
 
   // 获取当前代理节点信息
   const currentProxyInfo = useMemo(() => {

@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useRef } from 'react'
 
+import { useFloatingSupport } from '@/hooks/use-floating-support'
 import { useXboard } from '@/providers/xboard-context'
 import { showNotice } from '@/services/notice-service'
 import {
@@ -23,6 +24,7 @@ export const CrispSupport = () => {
   const { remote, session, userInfo, subscribeInfo, client, refreshing } =
     useXboard()
   const site = supportSite(remote)
+  const [floatingSupport] = useFloatingSupport()
   const brand = remote.remoteConfig.APP_NAME?.trim()
   const appName = brand && !/x\s*board|xborad/i.test(brand) ? brand : 'MuaCloud'
   const system = getSystem()
@@ -88,6 +90,10 @@ export const CrispSupport = () => {
       stop()
     }
   }, [site])
+
+  useEffect(() => {
+    chatRef.current?.setLauncherVisible(floatingSupport)
+  }, [site, floatingSupport])
 
   useEffect(() => {
     if (!site || window.CRISP_WEBSITE_ID !== site) return

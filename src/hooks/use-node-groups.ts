@@ -22,7 +22,7 @@ export function useNodeGroups() {
   const { rules } = useRulesData()
   const { current } = useProfiles()
   const uid = current?.uid ?? ''
-  const mode = (clashConfig?.mode || savedMode || 'rule').toLowerCase()
+  const mode = (clashConfig?.mode || savedMode || 'global').toLowerCase()
   const groups = useMemo<IProxyGroupItem[]>(() => {
     if (!proxies || mode === 'direct') return []
     if (mode === 'global')

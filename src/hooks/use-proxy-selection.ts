@@ -38,6 +38,7 @@ interface ProxyChangeRequest {
   proxyName: string
   previousProxy?: string
   skipConfigSave: boolean
+  resolve: (success: boolean) => void
 }
 
 // 代理选择 Hook
@@ -106,12 +107,14 @@ export const useProxySelection = (options: ProxySelectionOptions = {}) => {
         ) {
           void cleanupConnections(previousProxy)
         }
+        return true
       } catch (error) {
         console.error(
           `[ProxySelection] 代理切换失败: ${groupName} -> ${proxyName}`,
           error,
         )
         onError?.(error)
+        return false
       }
     },
     [config, onError, onSuccess, persistSelection, syncTraySelection],
@@ -125,7 +128,7 @@ export const useProxySelection = (options: ProxySelectionOptions = {}) => {
       while (pendingRequestRef.current) {
         const request = pendingRequestRef.current
         pendingRequestRef.current = null
-        await executeChange(request)
+        request.resolve(await executeChange(request))
       }
     } finally {
       isProcessingRef.current = false
@@ -142,13 +145,18 @@ export const useProxySelection = (options: ProxySelectionOptions = {}) => {
       previousProxy?: string,
       skipConfigSave: boolean = false,
     ) => {
-      pendingRequestRef.current = {
-        groupName,
-        proxyName,
-        previousProxy,
-        skipConfigSave,
-      }
-      void flushChangeQueue()
+      return new Promise<boolean>((resolve) => {
+        // A newer click supersedes only the queued request, never the one in flight.
+        pendingRequestRef.current?.resolve(false)
+        pendingRequestRef.current = {
+          groupName,
+          proxyName,
+          previousProxy,
+          skipConfigSave,
+          resolve,
+        }
+        void flushChangeQueue()
+      })
     },
     [flushChangeQueue],
   )

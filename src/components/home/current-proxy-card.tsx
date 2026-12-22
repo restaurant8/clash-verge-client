@@ -189,7 +189,7 @@ export const CurrentProxyCard = () => {
   })
 
   // 判断模式
-  const mode = clashConfig?.mode?.toLowerCase() || 'rule'
+  const mode = clashConfig?.mode?.toLowerCase() || 'global'
   const isGlobalMode = mode === 'global'
   const isDirectMode = mode === 'direct'
 

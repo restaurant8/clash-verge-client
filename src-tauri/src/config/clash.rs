@@ -12,6 +12,20 @@ use std::{
     str::FromStr as _,
 };
 
+pub const DEFAULT_CLASH_MODE: &str = "global";
+
+#[test]
+fn global_is_only_the_initial_mode() {
+    let mut config = IClashTemp::template();
+    assert_eq!(config.get_mode().as_deref(), Some("global"));
+    for manual in ["rule", "direct"] {
+        let mut patch = Mapping::new();
+        patch.insert("mode".into(), manual.into());
+        config.patch_config(&patch);
+        assert_eq!(config.get_mode().as_deref(), Some(manual));
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct IClashTemp(pub Mapping);
 
@@ -73,7 +87,7 @@ impl IClashTemp {
         map.insert("log-level".into(), "info".into());
         map.insert("allow-lan".into(), false.into());
         map.insert("ipv6".into(), true.into());
-        map.insert("mode".into(), "rule".into());
+        map.insert("mode".into(), DEFAULT_CLASH_MODE.into());
         map.insert(
             "external-controller".into(),
             network::DEFAULT_EXTERNAL_CONTROLLER.into(),

@@ -6,6 +6,7 @@ import { useListen } from '@/hooks/use-listen'
 import { useNodeGroups } from '@/hooks/use-node-groups'
 import { useSystemProxyState } from '@/hooks/use-system-proxy-state'
 import { useVerge } from '@/hooks/use-verge'
+import { useAiMode } from '@/providers/ai-mode-context'
 import {
   useAppRefreshers,
   useSystemData,
@@ -36,6 +37,7 @@ export function NetworkMonitor() {
     offlineMode,
   } = useXboard()
   const { mode, group, pending, incomplete } = useNodeGroups()
+  const { ready: aiReady } = useAiMode()
   const { sysproxy } = useSystemData()
   const { clashConfig } = useClashConfigData()
   const { verge } = useVerge()
@@ -100,6 +102,7 @@ export function NetworkMonitor() {
     }
     if (
       refreshing ||
+      !aiReady ||
       pending ||
       !verge ||
       !sysproxy ||
@@ -129,6 +132,7 @@ export function NetworkMonitor() {
     lastError,
     subscribeInfo,
     servers,
+    aiReady,
     pending,
     toggleSystemProxy,
   ])

@@ -132,7 +132,7 @@ const ProxyPage = () => {
 
   useEffect(() => {
     if (normalizedMode && !isMode(normalizedMode)) {
-      onChangeMode('rule')
+      onChangeMode('global')
     }
   }, [normalizedMode, onChangeMode])
 
@@ -195,7 +195,7 @@ const ProxyPage = () => {
       }
     >
       <ProxyGroups
-        mode={curMode ?? 'rule'}
+        mode={curMode ?? 'global'}
         isChainMode={isChainMode}
         chainConfigData={chainConfigData}
       />

@@ -11,6 +11,10 @@ import {
 import {
   indexNodes,
   bestAvailable,
+  autoCandidate,
+  isHighRate,
+  automaticTarget,
+  activeAutomaticGroup,
   regionOf,
   isSelectable,
   isAutomatic,
@@ -40,6 +44,7 @@ import { mock } from './desktop-fixture.mjs'
 const aliases = new Map([
   ['@/services/cmds', '../src/services/cmds.ts'],
   ['@/services/xboard/nodes', '../src/services/xboard/nodes.ts'],
+  ['./ai-mode', '../src/services/xboard/ai-mode.ts'],
   ['./http', './desktop-fixture.mjs'],
   ['./api-domain-health', '../src/services/xboard/api-domain-health.ts'],
   ['./profile-text', '../src/services/xboard/profile-text.ts'],
@@ -73,6 +78,9 @@ const {
   measureDelay,
   default: delayManager,
 } = await import('../src/services/delay.ts')
+const { aiNodeFilter, chooseAiNode } = await import(
+  '../src/services/xboard/ai-mode.ts'
+)
 const { normalizeRemoteConfig, parseEnvConfig } = await import(
   '../src/services/xboard/remote-config.ts'
 )
@@ -142,6 +150,250 @@ test('Concurrent provider reads share one request and the next refresh is indepe
   await calcuProxyProviders()
   assert.equal(mock.providerReads, 2)
 })
+test('AI exclusions use the remote list, accept names and codes and handle invalid settings safely', () => {
+  const setting = (text) =>
+    normalizeRemoteConfig(parseEnvConfig(text)).ai_excluded_regions
+  assert.equal(setting(''), 'CN,HK,MO,RU')
+  assert.equal(setting('ai_excluded_regions='), 'CN,HK,MO,RU')
+  assert.equal(setting('ai_excluded_regions=[invalid]'), 'CN,HK,MO,RU')
+  assert.equal(
+    setting('ai_excluded_regions="中国大陆，香港;MO、俄羅斯,HK|JP"'),
+    'CN,HK,MO,RU,JP',
+  )
+  assert.equal(
+    setting('ai_excluded_regions=jp;日本,SG,瑞士,英国'),
+    'JP,SG,CH,GB',
+  )
+  assert.equal(setting('ai_excluded_regions=JP,bogus'), 'JP,CN,HK,MO,RU')
+  assert.equal(setting('ai_excluded_regions=none'), 'none')
+  const codes =
+    'CN,HK,MO,TW,JP,KR,SG,MY,TH,VN,PH,ID,IN,RU,TR,AE,US,CA,GB,DE,FR,NL,AU,BR,NZ,CH,ES,IT,SE,FI,PL,AR,CL,ZA,NG,KH,LA,NP,BD'
+  assert.equal(setting('ai_excluded_regions=' + codes), codes)
+  assert.equal(
+    normalizeRemoteConfig({ ai_excluded_regions: codes }).ai_excluded_regions,
+    codes,
+  )
+})
+
+test('AI mode checks the exit, skips unknown labels and cannot select an unfiltered strategy', () => {
+  const accept = aiNodeFilter(normalizeRemoteConfig().ai_excluded_regions)
+  for (const name of [
+    'HK01',
+    '🇭🇰 1',
+    'HKG_02',
+    '澳门',
+    '北京',
+    '莫斯科',
+    '日本 → 香港',
+    'North Korea',
+    '亚洲',
+    '未知',
+    '日本 不支持 AI',
+    'US 01 GPT 不可用',
+    '日本 剩余流量',
+  ]) {
+    assert.equal(accept({ name, type: 'SS' }), false, name)
+  }
+  for (const name of [
+    '香港 → 東京',
+    'HK -> 🇯🇵',
+    'US-West',
+    '新加坡 02',
+    '瑞士 01',
+    '台湾',
+    'SGP01',
+  ]) {
+    assert.equal(accept({ name, type: 'SS' }), true, name)
+  }
+  for (const type of [
+    'unknown',
+    'Direct',
+    'Reject',
+    'Selector',
+    'URLTest',
+    'Fallback',
+    'LoadBalance',
+    'Relay',
+  ]) {
+    assert.equal(accept({ name: '日本', type }), false, type)
+  }
+  assert.equal(accept({ name: '日本', type: 'SS', all: ['HK'] }), false)
+  const remote = aiNodeFilter(
+    normalizeRemoteConfig({ ai_excluded_regions: '日本,CH' })
+      .ai_excluded_regions,
+  )
+  assert(!remote({ name: '香港 → 东京', type: 'SS' }))
+  assert(!remote({ name: '🇨🇭', type: 'SS' }))
+  assert(remote({ name: '香港', type: 'SS' }))
+  assert(!aiNodeFilter('none')({ name: '不明地区', type: 'SS' }))
+})
+
+test('AI selection uses raw core measurements, even when visible latency is ordered differently', async () => {
+  const group = {
+    name: 'GLOBAL',
+    now: '自动选择',
+    all: [
+      { name: '自动选择', type: 'URLTest', raw: 1 },
+      { name: '香港 01', type: 'SS', raw: 2 },
+      { name: '日本 01', type: 'SS', raw: 190 },
+      { name: '美国 01', type: 'SS', raw: 89 },
+      { name: '新加坡', type: 'SS', raw: 10000 },
+      { name: '台湾', type: 'SS', raw: -1 },
+    ],
+  }
+  const seen = []
+  const read = (item, target) => {
+    assert.equal(target, 'GLOBAL')
+    seen.push(item.name)
+    return item.raw
+  }
+  const pick = (exclusions) =>
+    chooseAiNode(
+      group,
+      aiNodeFilter(exclusions),
+      read,
+      10000,
+      new AbortController().signal,
+    )
+  assert.equal((await pick('HK')).name, '美国 01')
+  assert.deepEqual(seen, ['日本 01', '美国 01', '新加坡', '台湾'])
+  assert.equal((await pick('HK,US')).name, '日本 01')
+  assert.equal((await pick('HK,US,JP')).name, '台湾')
+  assert.equal(await pick('HK,US,JP,TW'), undefined)
+  assert.equal((await pick('none')).name, '香港 01')
+})
+
+test('AI selection keeps an untested eligible exit, rejects timeouts and aborts obsolete work', async () => {
+  const group = {
+    name: 'Main',
+    now: 'JP01',
+    all: [
+      { name: 'US01', type: 'SS' },
+      { name: 'JP01', type: 'SS' },
+    ],
+  }
+  const signal = new AbortController().signal
+  const accept = aiNodeFilter('HK')
+  assert.equal(
+    (await chooseAiNode(group, accept, () => -1, 5000, signal)).name,
+    'JP01',
+  )
+  for (const result of [0, 5000, 1e6, NaN]) {
+    assert.equal(
+      await chooseAiNode(group, accept, () => result, 5000, signal),
+      undefined,
+    )
+  }
+  assert.equal(
+    await chooseAiNode(group, accept, () => 12, 5000, AbortSignal.abort()),
+    undefined,
+  )
+})
+
+test('High-rate labels are backups above 5x, including decimal and full-width suffixes', () => {
+  for (const name of [
+    '高倍率 日本 1x',
+    '美国 [9x]',
+    '日本 10X',
+    '德国 5.1 ×',
+    '台湾【６ｘ】',
+  ]) {
+    assert.ok(isHighRate(name), name)
+  }
+  for (const name of [
+    '日本 12',
+    '日本 1x',
+    '台湾 2X',
+    '日本 5x',
+    '东京 [0.8x]',
+    '日本 5.00×',
+    '美国 10x20',
+  ]) {
+    assert.ok(!isHighRate(name), name)
+  }
+})
+
+test('Ordinary and AI choices wait for regular exits and only fall back within eligible regions', async () => {
+  const all = [
+    { name: '香港 1x', type: 'SS', delay: 20 },
+    { name: '日本 [高倍率] 9x', type: 'SS', delay: 2 },
+    { name: '新加坡 10x', type: 'SS', delay: 3 },
+    { name: '日本 5x', type: 'SS', delay: 80 },
+    { name: '美国 2x', type: 'SS', delay: 120 },
+    { name: '流量重置 日本', type: 'SS', delay: 1 },
+  ]
+  const group = { name: '节点选择', now: all[1].name, all }
+  const rows = () => all.map((node) => ({ node, delay: node.delay }))
+  const pickAi = () =>
+    chooseAiNode(
+      group,
+      aiNodeFilter('HK'),
+      (node) => node.delay,
+      5000,
+      new AbortController().signal,
+    )
+  assert.equal(bestAvailable(rows(), 5000).node, all[0])
+  assert.equal(await pickAi(), all[3])
+  all[0].delay = 5000
+  all[3].delay = 0
+  assert.equal(bestAvailable(rows(), 5000).node, all[4])
+  for (const pending of [-1, -2]) {
+    all[4].delay = pending
+    assert.equal(autoCandidate(rows(), 5000).node, all[4])
+    assert.equal(bestAvailable(rows(), 5000), undefined)
+    assert.equal(await pickAi(), all[4])
+  }
+  all[4].delay = 1e6
+  assert.equal(bestAvailable(rows(), 5000).node, all[1])
+  all[0].delay = 10
+  assert.equal(await pickAi(), all[1])
+  all[4].delay = 200
+  assert.equal(await pickAi(), all[4])
+})
+
+test('Only active automatic groups are adjusted, respecting fallback order and manual overrides', () => {
+  const all = ['美国 10x', '日本 1x', '台湾 2x'].map((name, i) => ({
+    name,
+    type: 'SS',
+    delay: [12, 90, 45][i],
+  }))
+  const auto = { name: '自动选择', type: 'URLTest', now: all[0].name, all }
+  const selector = { name: '节点选择', type: 'Selector', now: auto.name }
+  const root = { name: 'GLOBAL', type: 'Selector', now: selector.name }
+  const resolve = () => activeAutomaticGroup(root, [auto, selector])
+  const plan = (owned) => automaticTarget(auto, owned, (n) => n.delay, 5000)
+  assert.equal(resolve(), auto)
+  assert.equal(plan(), '台湾 2x')
+  auto.type = 'Fallback'
+  assert.equal(plan(), '日本 1x')
+  auto.fixed = auto.now
+  assert.equal(plan(), undefined)
+  auto.fixed = auto.now = all[1].name
+  assert.equal(plan(auto.fixed), undefined)
+  assert.equal(
+    automaticTarget(
+      { ...auto, all: all.slice(1) },
+      auto.fixed,
+      (n) => n.delay,
+      5000,
+    ),
+    '',
+  )
+  all[1].delay = 5000
+  assert.equal(plan(auto.fixed), '台湾 2x')
+  all[2].delay = 0
+  assert.equal(plan(auto.fixed), '')
+  auto.fixed = ''
+  auto.now = all[0].name
+  assert.equal(plan(), undefined)
+  all[2].delay = 210
+  assert.equal(plan(), '台湾 2x')
+  selector.now = all[0].name
+  assert.equal(resolve(), undefined)
+  selector.now = selector.name
+  assert.equal(resolve(), undefined)
+})
+
 test('Startup snapshots fill and sort the simple list without requesting a delay test', async () => {
   const groupName = 'startup'
   const names = ['US01', 'HK01', 'JP01', 'HK02']
@@ -847,6 +1099,45 @@ function supportFixture(initialEmail = null) {
   const stop = chat.listen()
   return { chat, calls, events, stop }
 }
+test('Hiding the support launcher survives profile updates, explicit chat and closing', () => {
+  const { chat, calls, events, stop } = supportFixture()
+  chat.setLauncherVisible(false)
+  chat.update(profileFor('a@example.test'))
+  events['session:loaded']()
+  assert.equal(calls.at(-1)[1], 'chat:hide')
+  assert(!calls.some(([, method]) => method === 'chat:show'))
+  events['chat:opened']()
+  assert.equal(calls.at(-1)[1], 'chat:hide')
+  chat.open()
+  assert.deepEqual(
+    calls.slice(-2).map(([, method]) => method),
+    ['chat:show', 'chat:open'],
+  )
+  events['chat:opened']()
+  chat.update(profileFor('a@example.test', '新套餐'))
+  assert.equal(calls.at(-1)[1], 'chat:show')
+  events['chat:closed']()
+  assert.equal(calls.at(-1)[1], 'chat:hide')
+  chat.update(profileFor('a@example.test'))
+  assert.equal(calls.at(-1)[1], 'chat:hide')
+  chat.setLauncherVisible(true)
+  assert.equal(calls.at(-1)[1], 'chat:show')
+  assert(!calls.some(([, method]) => method === 'session:reset'))
+  stop()
+  assert.deepEqual(events, {})
+})
+test('A hidden chat can be opened while loading and stays hidden on account change', () => {
+  const { chat, calls, events } = supportFixture()
+  chat.setLauncherVisible(false)
+  chat.update(profileFor('a@example.test'))
+  chat.open()
+  events['session:loaded']()
+  assert.equal(calls.at(-1)[1], 'chat:open')
+  chat.update(profileFor('b@example.test'))
+  assert.equal(calls.at(-1)[1], 'session:reset')
+  events['session:loaded']()
+  assert.equal(calls.at(-1)[1], 'chat:hide')
+})
 test('Slow chat load gets only the latest active account before opening', () => {
   const { chat, calls, events, stop } = supportFixture()
   chat.update(profileFor('old@example.test'))

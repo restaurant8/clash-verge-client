@@ -1,3 +1,4 @@
+import { DEFAULT_AI_EXCLUSIONS, normalizeAiExclusions } from './ai-mode'
 import { xboardFetch } from './http'
 import type { XboardRemoteConfig, XboardResolvedConfig } from './types'
 
@@ -33,6 +34,7 @@ export const XBOARD_SEED_REMOTE_CONFIG: XboardRemoteConfig = {
   plan_default_periods: '',
   discount_delay_seconds: 0,
   delay_display_scale: 0.5,
+  ai_excluded_regions: DEFAULT_AI_EXCLUSIONS,
   version: '1.0.0',
   update_notes: '',
   force_update: false,
@@ -171,6 +173,7 @@ export const normalizeRemoteConfig = (
         : toBoolean(input.dns_overwrite_enabled),
     plan_default_periods: String(merged.plan_default_periods || ''),
     discount_delay_seconds: toInteger(merged.discount_delay_seconds, 0),
+    ai_excluded_regions: normalizeAiExclusions(merged.ai_excluded_regions),
     delay_display_scale: clampNumber(
       toNumber(
         merged.delay_display_scale,

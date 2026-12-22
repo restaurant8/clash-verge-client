@@ -15,7 +15,7 @@ use self::{
 };
 use crate::utils::dirs;
 use crate::{
-    config::{Config, IVerge, PrfItem},
+    config::{Config, IVerge, PrfItem, exit_priority},
     constants,
     utils::tmpl,
 };
@@ -567,11 +567,28 @@ fn cleanup_proxy_groups(mut config: Mapping) -> Mapping {
                     });
                 }
 
+                let kind = group_map.get("type").and_then(Value::as_str);
+                let automatic = matches!(kind, Some("url-test" | "fallback"));
+                let selector = kind == Some("select");
                 if let Some(Value::Sequence(proxies)) = group_map.get_mut("proxies") {
                     proxies.retain(|proxy| match proxy {
                         Value::String(name) => allowed_names.contains(name.as_str()) || has_valid_provider,
                         _ => true,
                     });
+                    // Stable priority within each tier. Only adjust the runtime
+                    // copy, leaving saved choices and profile sources intact.
+                    let priority = |item: &Value| item.as_str().map_or(0, exit_priority);
+                    let builtin = |item: &Value| item.as_str().is_some_and(|s| BUILTIN_POLICIES.contains(&s));
+                    if automatic {
+                        for exits in proxies.split_mut(builtin) {
+                            exits.sort_by_cached_key(priority);
+                        }
+                    } else if selector
+                        && proxies.first().is_some_and(|v| priority(v) != 0)
+                        && let Some(index) = proxies.iter().position(|v| !builtin(v) && priority(v) == 0)
+                    {
+                        proxies[..=index].rotate_right(1);
+                    }
                 }
             }
         }
@@ -824,6 +841,34 @@ mod tests {
 
     fn mapping(yaml: &str) -> serde_yaml_ng::Mapping {
         serde_yaml_ng::from_str(yaml).expect("test config should be valid")
+    }
+
+    #[test]
+    fn ordinary_exits_keep_their_order_before_backups() {
+        let config = cleanup_proxy_groups(mapping(
+            r#"
+proxies: [JP9x, JP2x, US5x, US10x]
+proxy-groups:
+  - {name: A, type: fallback, proxies: [JP9x, JP2x, US10x, US5x]}
+  - {name: B, type: url-test, proxies: [JP9x, JP2x, US10x, US5x]}
+  - {name: C, type: select, proxies: [A, JP9x, JP2x]}
+  - {name: D, type: select, proxies: [JP9x, US5x]}
+  - {name: E, type: fallback, proxies: [JP9x, DIRECT]}
+  - {name: F, type: select, proxies: [JP9x, DIRECT, US5x]}
+"#,
+        ));
+        let groups = config["proxy-groups"].as_sequence().unwrap();
+        for group in &groups[..2] {
+            assert_eq!(
+                group["proxies"],
+                serde_yaml_ng::to_value(["JP2x", "US5x", "JP9x", "US10x"]).unwrap()
+            );
+        }
+        assert_eq!(groups[2]["proxies"][0], "A");
+        assert_eq!(groups[2]["proxies"][1], "JP9x");
+        assert_eq!(groups[3]["proxies"][0], "US5x");
+        assert_eq!(groups[4]["proxies"][0], "JP9x");
+        assert_eq!(groups[5]["proxies"][0], "US5x");
     }
 
     #[test]

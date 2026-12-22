@@ -101,9 +101,12 @@ const regions: Region[] = [
   ['非洲', /非洲|🇿🇦|🇳🇬|南非|尼日利亚|africa/i, 126, 199],
 ]
 
+// For a relay label such as “香港 → 日本”, prefer the final exit.
+export const exitLabel = (name: string) =>
+  name.split(/(?:→|->|=>|➜)/).at(-1) ?? name
+
 const matchRegion = (name: string) => {
-  // For a relay label such as “香港 → 日本”, prefer the final exit.
-  const exit = name.split(/(?:→|->|=>|➜)/).at(-1) ?? name
+  const exit = exitLabel(name)
   return regions.find(([, pattern]) => pattern.test(exit))
 }
 
@@ -126,22 +129,120 @@ export const isSelectable = (node: { type: string; name: string }) =>
     node.type?.replace(/[-_ ]/g, ''),
   ) && !['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'].includes(node.name)
 
-export const bestAvailable = <
-  T extends { delay: number; node: { type: string } },
->(
+export function isHighRate(name = '') {
+  if (!/[高xX×ｘＸ]/.test(name)) return false
+  if (/高\s*倍\s*率/.test(name)) return true
+  const rates = name
+    .normalize('NFKC')
+    .matchAll(/(?:^|[^\d.])(\d+(?:\.\d+)?)\s*[x×](?![a-z\d])/gi)
+  for (const [, value] of rates) if (Number(value) > 5) return true
+  return false
+}
+
+export const isAutoExit = (node: Pick<IProxyItem, 'name' | 'type' | 'all'>) =>
+  !!node.type &&
+  node.type !== 'unknown' &&
+  !node.all &&
+  !isStrategy(node.type) &&
+  isSelectable(node) &&
+  !/剩余流量|流量剩余|流量重置|下次重置|到期时间|过期时间|套餐到期|官网|官方网站|联系客服/.test(
+    node.name,
+  )
+
+type Candidate = {
+  delay: number
+  node: Pick<IProxyItem, 'type' | 'name' | 'all'>
+}
+
+// Wait for ordinary exits before spending extra traffic, even when a costly
+// exit was the first to return a sample. Manual selections bypass this ranking.
+export function autoCandidate<T extends Candidate>(
   rows: T[],
   timeout: number,
-) =>
-  rows.reduce<T | undefined>((best, row) => {
-    if (isStrategy(row.node.type) || !(row.delay > 0 && row.delay < timeout))
-      return best
-    return !best || row.delay < best.delay ? row : best
-  }, undefined)
+  current?: string,
+  ordered = false,
+) {
+  let best: T | undefined
+  let rank = Infinity
+  for (const row of rows) {
+    const { node, delay } = row
+    const pending = delay === -1 || delay === -2
+    if (!pending && !(delay > 0 && delay < timeout)) continue
+    if (!isAutoExit(node)) continue
+    const next = (isHighRate(node.name) ? 2 : 0) + Number(pending)
+    if (
+      next < rank ||
+      (next === rank &&
+        best &&
+        !ordered &&
+        (pending ? node.name === current : delay < best.delay))
+    ) {
+      best = row
+      rank = next
+    }
+  }
+  return best
+}
+
+export function bestAvailable<T extends Candidate>(rows: T[], timeout: number) {
+  const best = autoCandidate(rows, timeout)
+  return best && best.delay > 0 ? best : undefined
+}
+
+// GLOBAL can point to a selector that points to a URLTest or Fallback group.
+// Never move a selector away from an explicitly chosen exit.
+export function activeAutomaticGroup(
+  root: IProxyGroupItem | undefined,
+  groups: IProxyGroupItem[],
+) {
+  const seen = new Set<string>()
+  let group = root
+  while (group?.now && !seen.has(group.name)) {
+    if (isAutomatic(group.type)) return group
+    if (group.type !== 'Selector') return
+    seen.add(group.name)
+    const next = group.now
+    group = groups.find((item) => item.name === next)
+  }
+}
+
+// Keep the parent on its automatic strategy. An empty target releases only
+// our own temporary override when the ordinary exits are all down.
+export function automaticTarget(
+  group: IProxyGroupItem,
+  owned: string | undefined,
+  getDelay: (node: IProxyItem, group: string) => number,
+  timeout: number,
+  hasHighRate = group.all.some((node) => isHighRate(node.name)),
+) {
+  if (
+    !isAutomatic(group.type) ||
+    !group.now ||
+    (group.fixed && group.fixed !== owned)
+  )
+    return
+  const pinned = !!group.fixed && group.fixed === owned
+  if (!hasHighRate) return pinned ? '' : undefined
+  if (!pinned && !isHighRate(group.now)) return
+  const rows = group.all.map((node) => ({
+    node,
+    delay: getDelay(node, group.name),
+  }))
+  const best = autoCandidate(
+    rows,
+    timeout,
+    group.now,
+    group.type.toLowerCase() === 'fallback',
+  )
+  if (!best || isHighRate(best.node.name)) return pinned ? '' : undefined
+  if (best.node.name !== group.fixed) return best.node.name
+}
 
 export async function indexNodes(
   group: IProxyGroupItem,
   getDelay: (node: IProxyItem, group: string) => number,
   signal: AbortSignal,
+  accept: (node: IProxyItem) => boolean = isSelectable,
 ) {
   const result: { node: IProxyItem; region: string; delay: number }[] = []
   // Give navigation a frame before doing region recognition. Check elapsed
@@ -157,7 +258,7 @@ export async function indexNodes(
     }
     if (signal.aborted) return
     const node = group.all[i]
-    if (isSelectable(node))
+    if (accept(node))
       result.push({
         node,
         region: isStrategy(node.type) ? '策略' : regionOf(node.name),

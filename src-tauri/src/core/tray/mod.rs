@@ -1,4 +1,4 @@
-use crate::config::{IProfilePreview, IVerge};
+use crate::config::{DEFAULT_CLASH_MODE, IProfilePreview, IVerge};
 use crate::core::tray::menu_def::TrayAction;
 use crate::module::lightweight;
 use crate::process::AsyncHandler;
@@ -208,8 +208,8 @@ impl Tray {
                 .latest_arc()
                 .0
                 .get("mode")
-                .map(|val| val.as_str().unwrap_or("rule"))
-                .unwrap_or("rule")
+                .and_then(|val| val.as_str())
+                .unwrap_or(DEFAULT_CLASH_MODE)
                 .to_owned()
         };
         logging_error!(
@@ -566,7 +566,7 @@ async fn create_tray_menu(
     system_proxy_enabled: bool,
     tun_mode_enabled: bool,
 ) -> Result<tauri::menu::Menu<Wry>> {
-    let current_proxy_mode = mode.unwrap_or("");
+    let current_proxy_mode = mode.unwrap_or(DEFAULT_CLASH_MODE);
 
     let verge_settings = Config::verge().await.latest_arc();
     let show_outbound_modes_inline = verge_settings.tray_inline_outbound_modes.unwrap_or(false);

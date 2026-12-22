@@ -10,12 +10,14 @@ use super::notification::{FrontendEvent, NotificationSystem};
 #[derive(Debug)]
 pub struct Handle {
     is_exiting: AtomicBool,
+    exit_cleaned: tokio::sync::watch::Sender<bool>,
 }
 
 impl Default for Handle {
     fn default() -> Self {
         Self {
             is_exiting: AtomicBool::new(false),
+            exit_cleaned: tokio::sync::watch::Sender::new(false),
         }
     }
 }
@@ -84,8 +86,25 @@ impl Handle {
         });
     }
 
-    pub fn set_is_exiting(&self) {
-        self.is_exiting.store(true, Ordering::Release);
+    /// Only one of quit, restart and session shutdown may start cleanup.
+    pub fn try_begin_exit(&self) -> bool {
+        !self.is_exiting.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn mark_exit_cleaned(&self) {
+        self.exit_cleaned.send_replace(true);
+    }
+
+    // Windows can deliver Exit without ExitRequested, or during a quit or restart.
+    // Late callbacks must see completion even when no one was waiting at the time.
+    pub async fn finish_exit_once(&self, cleanup: impl Future<Output = bool>) {
+        if self.try_begin_exit() {
+            cleanup.await;
+            self.mark_exit_cleaned();
+        } else {
+            let mut done = self.exit_cleaned.subscribe();
+            let _ = done.wait_for(|finished| *finished).await;
+        }
     }
 
     pub fn is_exiting(&self) -> bool {
@@ -116,5 +135,61 @@ impl Handle {
 
     pub fn set_activation_policy_accessory(&self) {
         let _ = self.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::Handle;
+    use tokio::time::{Duration, timeout};
+
+    #[test]
+    fn concurrent_requests_only_start_one_cleanup() {
+        let handle = Handle::new();
+        assert!(!handle.is_exiting());
+        let winners = std::thread::scope(|scope| {
+            let requests: Vec<_> = (0..16).map(|_| scope.spawn(|| handle.try_begin_exit())).collect();
+            requests
+                .into_iter()
+                .filter_map(|task| task.join().ok())
+                .filter(|won| *won)
+                .count()
+        });
+        assert_eq!(winners, 1);
+        assert!(handle.is_exiting());
+    }
+
+    #[tokio::test]
+    async fn session_end_without_a_quit_request_runs_cleanup_once() {
+        let handle = Handle::new();
+        let calls = std::cell::Cell::new(0);
+        let cleanup = || async {
+            assert!(handle.is_exiting());
+            calls.set(calls.get() + 1);
+            true
+        };
+        timeout(Duration::from_secs(1), async {
+            handle.finish_exit_once(cleanup()).await;
+            handle.finish_exit_once(cleanup()).await;
+        })
+        .await
+        .expect("late exit callback should see earlier cleanup");
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn session_end_joins_a_quit_already_in_progress() {
+        let handle = Handle::new();
+        assert!(handle.try_begin_exit());
+        let pending = handle.finish_exit_once(async { panic!("duplicate cleanup") });
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            () = &mut pending => panic!("cleanup still in progress"),
+            () = tokio::task::yield_now() => handle.mark_exit_cleaned(),
+        }
+        timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("exit should resume");
     }
 }

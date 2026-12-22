@@ -41,7 +41,9 @@ pub async fn restart_clash_core() {
 pub async fn restart_app() {
     logging!(debug, Type::System, "启动重启应用流程");
     // 设置退出标志
-    handle::Handle::global().set_is_exiting();
+    if !handle::Handle::global().try_begin_exit() {
+        return;
+    }
 
     utils::server::shutdown_embedded_server();
     Config::apply_all_and_save_file().await;
@@ -59,6 +61,7 @@ pub async fn restart_app() {
     );
 
     let app_handle = handle::Handle::app_handle();
+    handle::Handle::global().mark_exit_cleaned();
     app_handle.restart();
 }
 

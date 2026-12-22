@@ -165,6 +165,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
         run: pnpm tauri build --target ${{ matrix.target }} ${{ needs.prepare-release.outputs.sign_args }}
 
+      - name: Test Windows shutdown and child cleanup
+        if: runner.os == 'Windows'
+        run: >-
+          cargo test --locked --release --target ${{ matrix.target }}
+          -p muacloud-client --lib -- core::handle::exit_tests core::manager::state::tests
+
       - name: Stage artifacts separately for each architecture
         uses: actions/upload-artifact@v4
         with:

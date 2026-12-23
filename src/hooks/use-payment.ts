@@ -5,7 +5,9 @@ import { openWebUrl } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
 import type { XboardApiClient } from '@/services/xboard/api'
 import {
+  OrderRejectedError,
   checkedOrderStatus,
+  checkoutHint,
   getCheckoutUrl,
   getTradeNo,
   isOpenOrder,
@@ -180,7 +182,7 @@ export function usePayment(
               snapshot = { ...snapshot, message: '', severity: 'info' }
             }
             const next =
-              orderPhase(status) === 'payable'
+              orderPhase(status) === 'payable' || snapshot.message
                 ? snapshot
                 : {
                     ...snapshot,
@@ -215,11 +217,15 @@ export function usePayment(
           })
           if (!current()) return
           const url = getCheckoutUrl(checkout)
-          if (url && !(await openWebUrl(url)))
-            hint = '未能打开支付页，请检查默认浏览器后再继续支付。'
-        } catch {
+          if (!url) hint = checkoutHint(checkout)
+          else if (!(await openWebUrl(url)))
+            hint = '未能打开支付页，请核对订单并检查默认浏览器后再继续支付。'
+        } catch (error) {
           // A failed response never authorizes an automatic retry.
-          hint = unknown
+          hint =
+            error instanceof OrderRejectedError
+              ? error.message
+              : '暂时无法确认是否已发起支付，请先查询订单，避免重复付款。'
         }
         watch(order, hint)
       }

@@ -33,7 +33,7 @@ import {
   useLiveProxyView,
 } from '@/providers/app-data-context'
 import { useDelayDisplay } from '@/providers/delay-display-context'
-import delayManager from '@/services/delay'
+import delayManager, { isDelayTimeout } from '@/services/delay'
 import { showNotice } from '@/services/notice-service'
 import {
   bestAvailable,
@@ -168,12 +168,21 @@ function GroupList({
   const switchingRef = useRef('')
   const choose = (name: string) => {
     if (switching || busy) return
-    if (
-      (indexed?.group !== group || enabled) &&
-      !group.all.some((node) => node.name === name && accept(node))
-    ) {
-      showNotice.info('线路已更新，请重新选择')
-      return
+    if (indexed?.group !== group || enabled) {
+      const candidate = group.all.find(
+        (node) => node.name === name && accept(node),
+      )
+      if (!candidate) {
+        showNotice.info('线路已更新，请重新选择')
+        return
+      }
+      if (
+        enabled &&
+        isDelayTimeout(delayManager.getDelayFix(candidate, group.name), timeout)
+      ) {
+        showNotice.info('该节点已超时，请重新测速或选择其他节点')
+        return
+      }
     }
     if (name === group.now) {
       remember(group)
@@ -471,7 +480,7 @@ function GroupList({
                   disabled={
                     busy ||
                     !!switching ||
-                    (enabled && (delay === 0 || delay >= timeout))
+                    (enabled && isDelayTimeout(delay, timeout))
                   }
                   aria-pressed={active}
                   onClick={() => choose(node.name)}

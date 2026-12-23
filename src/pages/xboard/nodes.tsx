@@ -7,7 +7,7 @@ import {
   CircularProgress,
   Typography,
 } from '@mui/material'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 
 import { ProxyGroups } from '@/components/proxy/proxy-groups'
@@ -16,7 +16,7 @@ import { XboardPage } from '@/components/xboard/xboard-page'
 import { useNodeGroups } from '@/hooks/use-node-groups'
 import { useAppRefreshers } from '@/providers/app-data-context'
 import { useXboard } from '@/providers/xboard-context'
-import { showNotice } from '@/services/notice-service'
+import { hideNotice, showNotice } from '@/services/notice-service'
 import { accountMessages, accountState } from '@/services/xboard/account-state'
 
 const NodesPage = () => {
@@ -33,15 +33,18 @@ const NodesPage = () => {
   const { mode, group, pending } = useNodeGroups()
   const { refreshProxy, refreshClashConfig } = useAppRefreshers()
   const [advanced, setAdvanced] = useState(false)
+  const updateNoticeRef = useRef<number | undefined>(undefined)
   const navigate = useNavigate()
   const state = accountState(subscribeInfo, servers.length)
   const loading =
     !lastError &&
     (pending || (!profileReady && (refreshing || !accountHydrated)))
   const refresh = async () => {
+    if (updateNoticeRef.current !== undefined)
+      hideNotice(updateNoticeRef.current)
     if (await refreshAccount()) {
       await refreshClashConfig()
-      showNotice.success('节点已更新')
+      updateNoticeRef.current = showNotice.success('节点已更新')
     }
   }
   return (

@@ -8,7 +8,7 @@ import {
   markApiCdnFailure,
 } from './api-domain-health'
 import { xboardFetch } from './http'
-import { OrderRejectedError, orderRejection } from './order'
+import { orderRejection } from './order'
 import { readProfileText } from './profile-text'
 import type { XboardAuthPayload, XboardOrderCheckoutResult } from './types'
 
@@ -79,6 +79,7 @@ const normalizeMessage = (value: unknown) => {
 const messageFromPayload = (payload: any, fallback: string) => {
   return (
     normalizeMessage(payload?.message) ||
+    normalizeMessage(payload?.msg) ||
     normalizeMessage(payload?.error) ||
     normalizeMessage(payload?.errors) ||
     fallback
@@ -86,8 +87,14 @@ const messageFromPayload = (payload: any, fallback: string) => {
 }
 
 const isAuthExpiredMessage = (message: string) =>
-  /unauthenticated|unauthorized|not\s*login|login\s*expired|invalid\s*token|token\s*(expired|invalid)|未登录|未登入|请先登录|请先登入|登录状态|登录.*(过期|失效)|登入状态|登入.*(過期|失效)|token.*(过期|失效|无效|過期|無效)/i.test(
+  /unauthenticated|unauthorized|not\s*login|(?:login|session)\s*expired|invalid\s*token|token\s*(expired|invalid)|未登录|未登入|请(?:先|重新)登[录入]|登录状态|(?:登录|会话).*(过期|失效)|登入状态|登入.*(過期|失效)|token.*(过期|失效|无效|過期|無效)/i.test(
     message,
+  )
+
+const indicatesExpiredSession = (payload: any, text: string) =>
+  Number(payload?.code) === 401 ||
+  isAuthExpiredMessage(
+    messageFromPayload(payload, text.includes('<') ? '' : text),
   )
 
 const emitAuthExpired = (error: XboardAuthExpiredError) => {
@@ -233,7 +240,12 @@ export class XboardApiClient {
     const method = options.method ?? 'GET'
     const orderWrite =
       method === 'POST' && path.startsWith('/api/v1/user/order/')
-    const savingOrder = path === '/api/v1/user/order/save'
+    const orderAction =
+      path === '/api/v1/user/order/save'
+        ? 'create'
+        : path === '/api/v1/user/order/checkout'
+          ? 'checkout'
+          : undefined
     const canFailover = !orderWrite && (options.failover ?? method === 'GET')
     const headers: Record<string, string> = {
       Accept: options.rawText
@@ -281,17 +293,17 @@ export class XboardApiClient {
           ? await readProfileText(response)
           : await response.text()
 
+        // A write has one response. Classify it outside the transport catch
+        // so an expired session or business refusal never penalizes the CDN.
         if (
-          savingOrder &&
           !response.ok &&
-          ![401, 403].includes(response.status)
-        ) {
-          const rejection = orderRejection(
-            parseJsonMaybe(text),
-            response.status,
-          )
-          if (rejection) throw rejection
-        }
+          (!canFailover ||
+            response.status === 401 ||
+            (response.status === 403 &&
+              options.authData &&
+              indicatesExpiredSession(parseJsonMaybe(text), text)))
+        )
+          return { baseUrl, response, text }
 
         if (
           !response.ok &&
@@ -314,7 +326,6 @@ export class XboardApiClient {
         if (isCdnApiRequest) clearApiCdnFailure(baseUrl)
         return { baseUrl, response, text }
       } catch (error) {
-        if (error instanceof OrderRejectedError) throw error
         if (isCdnApiRequest && !signal?.aborted) {
           markApiCdnFailure(baseUrl)
         }
@@ -374,21 +385,34 @@ export class XboardApiClient {
 
     if (!response.ok) {
       const payload = parseJsonMaybe(text)
-      const error = new Error(
-        messageFromPayload(
-          payload,
-          text || `请求失败：HTTP ${response.status}`,
-        ),
+      const cdn = this.cdnApiBaseUrls.has(baseUrl)
+      const message = messageFromPayload(
+        payload,
+        text.includes('<') ? '' : text,
       )
-
+      // A CDN can also return its own 403 block page. Only expire a session
+      // when the API identifies an auth failure, never on a gateway page.
       if (
         options.authData &&
-        (response.status === 401 || response.status === 403)
+        (response.status === 401 ||
+          (response.status === 403 &&
+            (!cdn || indicatesExpiredSession(payload, text))))
       ) {
-        throwAuthExpired(error.message, response.status)
+        throwAuthExpired('登录状态已失效，请重新登录', response.status)
       }
-
-      throw error
+      if (orderAction) {
+        const rejection = orderRejection(payload, response.status, orderAction)
+        if (rejection) throw rejection
+      }
+      if (
+        cdn &&
+        (this.shouldFailoverStatus(response.status) ||
+          (response.status === 403 && !payload))
+      )
+        markApiCdnFailure(baseUrl)
+      if (cdn && response.status === 403)
+        throw new Error('当前请求被拒绝，请稍后再试。')
+      throw new Error(message || `请求失败：HTTP ${response.status}`)
     }
 
     if (this.isApiPath(path)) this.activeApiBaseUrl = baseUrl
@@ -405,17 +429,17 @@ export class XboardApiClient {
       typeof payload === 'object' &&
       payload.status === 'fail'
     ) {
-      const message = messageFromPayload(payload, '登录状态已失效，请重新登录')
+      const message = messageFromPayload(payload, '')
       if (
         path.includes('/api/v1/user/checkLogin') ||
         isAuthExpiredMessage(message)
       ) {
-        throwAuthExpired(message)
+        throwAuthExpired(message || '登录状态已失效，请重新登录')
       }
     }
 
-    if (savingOrder) {
-      const rejection = orderRejection(payload, response.status)
+    if (orderAction) {
+      const rejection = orderRejection(payload, response.status, orderAction)
       if (rejection) throw rejection
     }
     const result = unwrapResult(payload)

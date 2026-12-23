@@ -28,7 +28,11 @@ export class OrderRejectedError extends Error {
   }
 }
 
-export function orderRejection(payload: unknown, httpStatus = 200) {
+export function orderRejection(
+  payload: unknown,
+  httpStatus = 200,
+  action: 'create' | 'checkout' = 'create',
+) {
   if (!payload || typeof payload !== 'object') return
   const record = payload as XboardRecord
   const fields =
@@ -43,22 +47,40 @@ export function orderRejection(payload: unknown, httpStatus = 200) {
       String(record.status).toLowerCase(),
     ) ||
     record.success === false ||
+    (action === 'checkout' && record.data === false && !!reason) ||
     [400, 409, 422, 429].includes(httpStatus) ||
     [400, 409, 422, 429].includes(Number(record.code)) ||
     ((httpStatus === 500 || Number(record.code) === 500) &&
-      /套餐|订单|支付|付款|优惠|周期|库存|售罄|续费|流量|余额|unpaid|pending order/i.test(
+      /套餐|订单|支付|付款|优惠|周期|库存|售罄|续费|流量|余额|金额|限额|渠道|维护|unpaid|pending order/i.test(
         reason ?? '',
       ))
   if (!rejected) return
-  if (httpStatus === 429)
-    return new OrderRejectedError('操作太频繁，请稍后再试。')
-  if (reason && /unpaid|pending order/i.test(reason))
-    return new OrderRejectedError('你还有待支付的订单。')
   const safe =
     reason &&
     reason.length <= 120 &&
     /[\u4e00-\u9fff]/.test(reason) &&
-    !/[<>]|https?:|SQLSTATE|Bearer\s|token[=:]/i.test(reason)
+    !/[<>]|:\/\/|SQLSTATE|Bearer\s|token|password|exception|[\r\n]/i.test(
+      reason,
+    )
+  if (action === 'checkout') {
+    let detail = '暂时无法发起支付。'
+    if (httpStatus === 429 || Number(record.code) === 429)
+      detail = '操作太频繁，请稍后再试。'
+    else if (/余额不足|insufficient (?:funds|balance)/i.test(reason ?? ''))
+      detail = '账户余额不足，请更换支付方式。'
+    else if (/限额|金额超限|超过.*上限|amount limit/i.test(reason ?? ''))
+      detail = '金额超过支付限额，请更换支付方式。'
+    else if (/维护|maintenance/i.test(reason ?? ''))
+      detail = '当前支付渠道正在维护，请更换支付方式。'
+    else if (/通道关闭|渠道关闭/.test(reason ?? ''))
+      detail = '当前支付方式暂不可用，请更换支付方式。'
+    else if (safe) detail = reason.replace(/[。！!，,\s]+$/, '') + '。'
+    return new OrderRejectedError(detail + '请先核对订单，避免重复付款。')
+  }
+  if (httpStatus === 429)
+    return new OrderRejectedError('操作太频繁，请稍后再试。')
+  if (reason && /unpaid|pending order/i.test(reason))
+    return new OrderRejectedError('你还有待支付的订单。')
   return new OrderRejectedError(
     safe ? reason : '暂时无法创建订单，请核对套餐和付费周期。',
   )
@@ -137,8 +159,15 @@ export const findPaymentById = (payments: XboardRecord[], id: string) =>
 export const getDefaultPaymentId = (payments: XboardRecord[]) =>
   getPaymentId(getUsablePayments(payments)[0])
 
-const isWebUrl = (value: unknown) =>
-  typeof value === 'string' && /^https?:\/\//i.test(value)
+const isWebUrl = (value: unknown): value is string => {
+  if (typeof value !== 'string' || !/^https?:\/\//i.test(value)) return false
+  try {
+    const url = new URL(value)
+    return !!url.hostname && !url.username && !url.password
+  } catch {
+    return false
+  }
+}
 
 export const getCheckoutUrl = (
   checkout:
@@ -168,6 +197,17 @@ export const getCheckoutUrl = (
   }
 
   return ''
+}
+
+export function checkoutHint(checkout: unknown) {
+  const result =
+    checkout && typeof checkout === 'object' && 'data' in checkout
+      ? checkout.data
+      : checkout
+  // Balance and zero-cost orders can settle without opening a browser.
+  if (result === true) return ''
+  if (result === false) return '未能发起支付，请先核对订单，避免重复付款。'
+  return '无法打开支付链接，请先核对订单，再更换支付方式或联系客服。'
 }
 
 export function orderPhase(value: unknown) {

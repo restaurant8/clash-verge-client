@@ -10,6 +10,25 @@ import {
 // exits are eligible. A continent, an unknown label or a group isn't an exit.
 export const DEFAULT_AI_EXCLUSIONS = 'CN,HK,MO,RU'
 
+export type AiSelection = { group: string; node: string }
+
+// Selection changes share one queue. Restore each group in order and keep
+// going if a node has disappeared or one switch fails.
+export async function restoreAiSelections(
+  selections: AiSelection[],
+  restore: (selection: AiSelection) => Promise<boolean>,
+) {
+  let failed = 0
+  for (const selection of selections) {
+    try {
+      if (!(await restore(selection))) failed++
+    } catch {
+      failed++
+    }
+  }
+  return failed
+}
+
 const codes = new Map<string, string>([
   ['中国大陆', 'CN'],
   ['香港', 'HK'],

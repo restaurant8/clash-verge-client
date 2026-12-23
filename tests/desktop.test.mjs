@@ -8,6 +8,11 @@ import {
   accountState,
   serverList,
 } from '../src/services/xboard/account-state.ts'
+import { isApiCdnCoolingDown } from '../src/services/xboard/api-domain-health.ts'
+import {
+  AI_MODE_KEY,
+  clearXboardSession,
+} from '../src/services/xboard/session.ts'
 import {
   indexNodes,
   bestAvailable,
@@ -27,6 +32,7 @@ import {
   trackedOrder,
   isOpenOrder,
   getCheckoutUrl,
+  checkoutHint,
   getTradeNo,
   OrderRejectedError,
   orderReviewMessage,
@@ -71,20 +77,25 @@ const hooks = registerHooks({
 const { calcuProxies, calcuProxyProviders } = await import(
   '../src/services/cmds.ts'
 )
-const { ensureXboardSubscriptionProfile: sync, getActiveSubscriptionToken } =
-  await import('../src/services/xboard/subscription.ts')
+const {
+  ensureXboardSubscriptionProfile: sync,
+  getActiveSubscriptionToken,
+  managedProfileMessage,
+} = await import('../src/services/xboard/subscription.ts')
 const {
   createDelayDisplay,
+  isDelayTimeout,
   measureDelay,
   default: delayManager,
 } = await import('../src/services/delay.ts')
-const { aiNodeFilter, chooseAiNode } = await import(
+const { aiNodeFilter, chooseAiNode, restoreAiSelections } = await import(
   '../src/services/xboard/ai-mode.ts'
 )
 const { normalizeRemoteConfig, parseEnvConfig } = await import(
   '../src/services/xboard/remote-config.ts'
 )
-const { XboardApiClient } = await import('../src/services/xboard/api.ts')
+const { XboardApiClient, XBOARD_AUTH_EXPIRED_EVENT, XboardAuthExpiredError } =
+  await import('../src/services/xboard/api.ts')
 const { usePayment } = await import('../src/hooks/use-payment.ts')
 hooks.deregister()
 
@@ -288,6 +299,50 @@ test('AI selection keeps an untested eligible exit, rejects timeouts and aborts 
     await chooseAiNode(group, accept, () => 12, 5000, AbortSignal.abort()),
     undefined,
   )
+})
+
+test('AI selection distinguishes untested nodes from actual timeouts in the shared snapshot', () => {
+  const node = { name: '日本 03', type: 'SS', history: [] }
+  const timedOut = () =>
+    isDelayTimeout(delayManager.getDelayFix(node, 'GLOBAL'), 10000)
+  assert(aiNodeFilter('HK')(node))
+  assert.equal(timedOut(), false)
+  node.history.push({ delay: 0, time: new Date().toISOString() })
+  assert.equal(timedOut(), true)
+  node.history.push({ delay: 51, time: new Date().toISOString() })
+  assert.equal(timedOut(), false)
+})
+
+test('AI recovery continues after rejected and failed switches', async () => {
+  const selections = ['first', 'missing', 'last'].map((group) => ({
+    group,
+    node: '日本',
+  }))
+  const attempts = []
+  const failed = await restoreAiSelections(selections, async ({ group }) => {
+    attempts.push(group)
+    if (group === 'first') throw new Error('offline')
+    return group !== 'missing'
+  })
+  assert.equal(failed, 2)
+  assert.deepEqual(attempts, ['first', 'missing', 'last'])
+})
+
+test('A completed logout removes remembered AI selections without clearing unrelated preferences', (t) => {
+  const old = globalThis.window
+  t.after(() => {
+    globalThis.window = old
+  })
+  const keys = new Set([
+    AI_MODE_KEY,
+    'xboard.session.v1',
+    'muacloud.favorites:demo',
+  ])
+  globalThis.window = {
+    localStorage: { removeItem: (key) => keys.delete(key) },
+  }
+  clearXboardSession()
+  assert.deepEqual([...keys], ['muacloud.favorites:demo'])
 })
 
 test('High-rate labels are backups above 5x, including decimal and full-width suffixes', () => {
@@ -694,6 +749,36 @@ test('Unchanged active profile only refreshes metadata', async () => {
     ['read_profile_file', 'patch_profile'],
   )
 })
+test('Missing managed files take the validated repair path without creating a second profile', async () => {
+  mock.previous = ''
+  assert.equal(await sync(client, 'test', config), uid)
+  assert.deepEqual(commands(), [
+    'get_profiles',
+    'read_profile_file',
+    'save_profile_file',
+    'patch_profile',
+  ])
+  assert.equal(mock.calls[1][1].managedSync, true)
+  assert.equal(mock.calls[2][1].managedSync, true)
+})
+test('A read error cannot overwrite an inaccessible profile', async () => {
+  mock.previous = Promise.reject(new Error('文件被占用'))
+  await assert.rejects(sync(client, 'test', config), /文件被占用/)
+  assert.deepEqual(commands(), ['get_profiles', 'read_profile_file'])
+  assert.match(managedProfileMessage('managed_profile_read_failed'), /占用/)
+  assert.match(
+    managedProfileMessage('managed_profile_backup_failed'),
+    /保留原文件/,
+  )
+  assert.match(
+    managedProfileMessage('managed_profile_write_failed'),
+    /写入权限/,
+  )
+  assert.equal(
+    managedProfileMessage('file:///private/customer.yaml'),
+    undefined,
+  )
+})
 test('Changed active profile is saved once without another activation or restart', async () => {
   await sync(client, 'test', config)
   assert.deepEqual(commands(), [
@@ -759,6 +844,105 @@ test('A wrapped creation receipt keeps its exact trade number and rejects invali
   ]) {
     assert.equal(getTradeNo(value), '')
   }
+})
+test('A CDN login failure expires the session once without repeating or cooling down a write', async (t) => {
+  const old = globalThis.window
+  t.after(() => {
+    globalThis.window = old
+  })
+  globalThis.window = new EventTarget()
+  const events = []
+  window.addEventListener(XBOARD_AUTH_EXPIRED_EVENT, (e) =>
+    events.push(e.detail.status),
+  )
+  const cdn = 'https://auth-cdn.test'
+  const api = new XboardApiClient('https://origin.test', 'demo', [], [cdn])
+  let writes = 0
+  for (const method of [
+    'saveOrder',
+    'checkoutOrder',
+    'cancelOrder',
+    'createTicket',
+    'replyTicket',
+    'closeTicket',
+  ]) {
+    for (const status of [403, 401]) {
+      mock.fetch = async (url, options) => {
+        writes++
+        assert.equal(options.method, 'POST')
+        assert.equal(new URL(url).origin, cdn)
+        return Response.json(
+          { status: 'fail', message: '登录已过期，请重新登录' },
+          { status },
+        )
+      }
+      await assert.rejects(api[method]('demo', {}), XboardAuthExpiredError)
+      assert.equal(events.at(-1), status)
+      assert.equal(events.length, writes)
+      assert.equal(isApiCdnCoolingDown(cdn), false)
+    }
+  }
+  assert.equal(writes, 12)
+})
+test('A CDN block page cannot log out an account or resend payment', async () => {
+  const cdn = 'https://block-cdn.test'
+  const api = new XboardApiClient('https://origin.test', 'demo', [], [cdn])
+  let writes = 0
+  mock.fetch = async () => {
+    writes++
+    return new Response('<html>Forbidden</html>', { status: 403 })
+  }
+  await assert.rejects(
+    api.checkoutOrder('demo', {}),
+    (e) =>
+      !(e instanceof XboardAuthExpiredError) && !e.message.includes('html'),
+  )
+  assert.equal(writes, 1)
+  assert(isApiCdnCoolingDown(cdn))
+})
+test('Checkout business errors give safe advice without a second charge or CDN cooldown', async () => {
+  const cdn = 'https://checkout-cdn.test'
+  const api = new XboardApiClient('https://origin.test', 'test', [], [cdn])
+  const cases = [
+    [422, { message: '该支付渠道维护中' }, /维护/],
+    [200, { status: 'fail', message: '余额不足' }, /余额不足/],
+    [500, { message: '金额超限' }, /限额/],
+    [400, { errors: { method: ['不支持该付款方式'] } }, /不支持该付款方式/],
+    [200, { status: 'fail' }, /暂时无法发起支付/],
+    [422, { message: '内部错误 token=secret' }, /暂时无法发起支付/],
+  ]
+  let writes = 0
+  for (const [status, body, reason] of cases) {
+    mock.fetch = async () => {
+      writes++
+      return Response.json(body, { status })
+    }
+    await assert.rejects(
+      api.checkoutOrder('demo', {}),
+      (e) =>
+        e instanceof OrderRejectedError &&
+        reason.test(e.message) &&
+        e.message.includes('避免重复付款') &&
+        !e.message.includes('secret'),
+    )
+    assert.equal(isApiCdnCoolingDown(cdn), false)
+  }
+  assert.equal(writes, cases.length)
+})
+test('Unsupported payment links give guidance while balance payments can finish without a browser', () => {
+  for (const invalid of [
+    'weixin://wxpay/mock',
+    'https://',
+    { data: 'file:///demo' },
+    { type: 1 },
+    null,
+  ]) {
+    assert.equal(getCheckoutUrl(invalid), '')
+    assert.match(checkoutHint(invalid), /支付链接/)
+  }
+  assert.match(checkoutHint(false), /未能发起支付/)
+  assert.equal(checkoutHint({ type: 2, data: true }), '')
+  assert.equal(checkoutHint(true), '')
 })
 test('Order creation uses the last working domain once, even if the receipt is lost', async () => {
   const api = new XboardApiClient('https://slow.test', 'test', [

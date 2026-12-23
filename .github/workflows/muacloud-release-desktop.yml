@@ -229,6 +229,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # A replacement must explicitly identify the exact previous release
+          # in the tagged commit. Keep ordinary releases create-only.
+          expected="$(git log -1 --format='%(trailers:key=Replace-Release,valueonly)')"
+          if [[ -n "$expected" ]]; then
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag && "$PRERELEASE" == false ]]
+            node scripts/replace-desktop-release.mjs "$expected"
+            exit 0
+          fi
           if gh release view "$RELEASE_TAG" --repo "$PUBLIC_RELEASE_REPOSITORY" >/dev/null 2>&1; then
             echo "Will not overwrite an existing release. Use a new version." >&2
             exit 1

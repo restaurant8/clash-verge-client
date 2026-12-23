@@ -33,7 +33,7 @@ import { useVerge } from '@/hooks/use-verge'
 import { useAiMode } from '@/providers/ai-mode-context'
 import { useLiveProxyView, useProxiesData } from '@/providers/app-data-context'
 import { updateProxyChainConfigInRuntime } from '@/services/cmds'
-import delayManager from '@/services/delay'
+import delayManager, { isDelayTimeout } from '@/services/delay'
 import { showNotice } from '@/services/notice-service'
 import { debugLog } from '@/utils/debug'
 
@@ -396,10 +396,17 @@ export const ProxyGroups = (props: Props) => {
         showNotice.info('AI 模式下不能选择此节点或策略，请先关闭 AI 模式')
         return
       }
+      if (
+        ai.enabled &&
+        isDelayTimeout(delayManager.getDelayFix(proxy, group.name), timeout)
+      ) {
+        showNotice.info('该节点已超时，请重新测速或选择其他节点')
+        return
+      }
       ai.remember(group)
       void changeProxy(group.name, proxy.name, group.now, ai.enabled)
     },
-    [ai, changeProxy, isChainMode, t],
+    [ai, changeProxy, isChainMode, t, timeout],
   )
 
   // 测全部延迟

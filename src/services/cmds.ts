@@ -39,16 +39,21 @@ export async function viewProfile(index: string) {
   return invoke<void>('view_profile', { index })
 }
 
-export async function readProfileFile(index: string) {
-  return invoke<string>('read_profile_file', { index })
+export async function readProfileFile(index: string, managedSync = false) {
+  return invoke<string>('read_profile_file', { index, managedSync })
 }
 
-export async function saveProfileFile(index: string, fileData: string) {
+export async function saveProfileFile(
+  index: string,
+  fileData: string,
+  managedSync = false,
+) {
   return (
     (
       await invoke<ValidationOutcome>('save_profile_file', {
         index,
         fileData,
+        managedSync,
       })
     ).status === 'valid'
   )

@@ -37,6 +37,7 @@ import {
 import {
   ensureXboardSubscriptionProfile,
   getActiveSubscriptionToken,
+  managedProfileMessage,
 } from '@/services/xboard/subscription'
 import type {
   XboardAccountSnapshot,
@@ -382,7 +383,8 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
     const now = Date.now()
     if (now - lastAuthExpiredNoticeAtRef.current < 1000) return
     lastAuthExpiredNoticeAtRef.current = now
-    showNotice.error(`登录状态已失效，请重新登录：${message}`)
+    const prompt = '登录状态已失效，请重新登录'
+    showNotice.error(message === prompt ? prompt : `${prompt}：${message}`)
   }, [])
 
   const handleAuthExpired = useCallback(
@@ -495,7 +497,8 @@ export const XboardProvider = ({ children }: { children: ReactNode }) => {
           }
           return true
         } catch (error) {
-          if (current() && !handleAuthExpired(error)) setLastError(stage)
+          if (current() && !handleAuthExpired(error))
+            setLastError(managedProfileMessage(error) ?? stage)
           return false
         } finally {
           if (current()) {

@@ -8,8 +8,14 @@ import { useVerge } from '@/hooks/use-verge'
 import delayManager, { isDelayTimeout } from '@/services/delay'
 import { showNotice } from '@/services/notice-service'
 import { queryClient } from '@/services/query-client'
-import { aiNodeFilter, chooseAiNode } from '@/services/xboard/ai-mode'
+import {
+  type AiSelection,
+  aiNodeFilter,
+  chooseAiNode,
+  restoreAiSelections,
+} from '@/services/xboard/ai-mode'
 import { isHighRate, readCore } from '@/services/xboard/nodes'
+import { AI_MODE_KEY } from '@/services/xboard/session'
 
 import { AiModeContext } from './ai-mode-context'
 import {
@@ -29,7 +35,7 @@ function findGroup(view: ProxyView | undefined, name: string) {
 
 type Preference = {
   uid: string
-  previous: { group: string; node: string }[]
+  previous: AiSelection[]
 }
 
 // One controller for the home screen, startup auto-connect and both node views.
@@ -45,7 +51,7 @@ export function AiModeProvider({ children }: { children: ReactNode }) {
   const exclusions = remote.remoteConfig.ai_excluded_regions
   const eligible = useMemo(() => aiNodeFilter(exclusions), [exclusions])
   const [pref, save] = useLocalStorageState<Preference | undefined>(
-    'muacloud.ai-mode',
+    AI_MODE_KEY,
     {
       onError: () => showNotice.info('未能保存 AI 模式设置'),
     },
@@ -58,6 +64,11 @@ export function AiModeProvider({ children }: { children: ReactNode }) {
   const [backup, setBackup] = useState('')
   const [failure, setFailure] = useState('')
   const [empty, setEmpty] = useState(false)
+  useEffect(() => {
+    // clearXboardSession removes storage. Also forget the mounted provider's
+    // copy so logging back into the same profile cannot revive that session.
+    if (!session && pref) save(undefined)
+  }, [session, pref, save])
   const scope = JSON.stringify([uid, group?.name])
   const attempt = JSON.stringify([scope, exclusions])
   const current = enabled && group?.all.find((node) => node.name === group.now)
@@ -66,7 +77,11 @@ export function AiModeProvider({ children }: { children: ReactNode }) {
     !!current && eligible(current) && !isDelayTimeout(delay, timeout)
   // If startup had no samples, rank the exits once the core supplies them.
   // A later manual choice stays put while it remains eligible.
-  const rerank = untested === group?.now && delay > 0
+  const provisional =
+    enabled && !!untested && untested === group?.now && prepared === scope
+  const rerank = provisional && delay > 0
+  const waitingForSamples =
+    provisional && delay < 0 && !busy && failure !== attempt
   const waitingForProfile = !!session && !!pref?.uid && !uid
   const ordinary = useAutomaticExit(
     uid,
@@ -80,7 +95,12 @@ export function AiModeProvider({ children }: { children: ReactNode }) {
   )
   const recovering =
     enabled && !!backup && backup === group?.now && prepared === scope
-  useLiveProxyView(recovering ? 'list' : false)
+  // Share the core's existing snapshots even away from the home/list pages.
+  // Manual-only profiles may never supply a result. Do not start a speed test.
+  useLiveProxyView(
+    waitingForSamples ? 'startup' : recovering ? 'list' : false,
+    60000,
+  )
   const ready = !enabled
     ? !waitingForProfile && ordinary.ready
     : !busy && valid && prepared === scope && !rerank
@@ -143,7 +163,7 @@ export function AiModeProvider({ children }: { children: ReactNode }) {
     if (
       !enabled ||
       busy ||
-      (ready && !recovering) ||
+      (ready && !recovering && !waitingForSamples) ||
       pending ||
       refreshing ||
       !profileReady ||
@@ -165,6 +185,12 @@ export function AiModeProvider({ children }: { children: ReactNode }) {
       if (controller.signal.aborted || findGroup(latest, group.name) !== group)
         return
       if (ready && (!node || isHighRate(node.name))) return
+      if (
+        waitingForSamples &&
+        node &&
+        delayManager.getDelayFix(node, group.name) < 0
+      )
+        return
       if (node) void apply(group, node)
       else setEmpty(true)
     })
@@ -174,6 +200,7 @@ export function AiModeProvider({ children }: { children: ReactNode }) {
     busy,
     ready,
     recovering,
+    waitingForSamples,
     pending,
     refreshing,
     profileReady,
@@ -191,6 +218,7 @@ export function AiModeProvider({ children }: { children: ReactNode }) {
     setEmpty(false)
     void refreshProxy()
   })
+  const currentPreference = useMemoizedFn(() => (enabled ? pref : undefined))
   const toggle = useLockFn(async () => {
     if (busy) return
     setFailure('')
@@ -212,15 +240,22 @@ export function AiModeProvider({ children }: { children: ReactNode }) {
     }
     setBusy(true)
     try {
-      for (const { group: name, node } of pref.previous) {
-        const target = findGroup(proxies, name)
-        if (!target?.all.some((item) => item.name === node)) continue
-        if (!(await switchTo(target, node))) throw new Error()
-      }
-    } catch {
-      showNotice.info('AI 模式已关闭，未能恢复原节点，请手动选择')
+      const failed = await restoreAiSelections(
+        pref.previous,
+        async ({ group: name, node }) => {
+          if (currentPreference() !== pref) return false
+          const latest = queryClient.getQueryData<ProxyView>(['getProxies'])
+          const target = findGroup(latest ?? proxies, name)
+          if (!target?.all.some((item) => item.name === node)) return false
+          return switchTo(target, node)
+        },
+      )
+      if (failed && currentPreference() === pref)
+        showNotice.info(
+          `AI 模式已关闭，${failed} 个分组未能恢复原节点，请手动选择`,
+        )
     } finally {
-      save(undefined)
+      if (currentPreference() === pref) save(undefined)
       setBusy(false)
     }
   })

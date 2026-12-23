@@ -13,6 +13,19 @@ import type { XboardRemoteConfig, XboardRecord } from './types'
 const XBOARD_PROFILE_UID = 'xboard-subscription-profile'
 const XBOARD_PROFILE_DESC = '由云端订阅服务生成，连接前会重新校验套餐和节点。'
 
+// Only these native errors are safe to surface. Other failures can contain
+// a private file path, account URL or server response.
+export function managedProfileMessage(error: unknown) {
+  switch (error) {
+    case 'managed_profile_read_failed':
+      return '无法读取本地节点文件，请检查文件是否被占用或缺少访问权限'
+    case 'managed_profile_backup_failed':
+      return '无法备份损坏的节点文件，已保留原文件，请检查写入权限和磁盘空间'
+    case 'managed_profile_write_failed':
+      return '无法保存节点文件，请检查文件占用、写入权限和磁盘空间'
+  }
+}
+
 const numberValue = (value: unknown) => {
   const parsed = Number(value ?? 0)
   return Number.isFinite(parsed) ? parsed : 0
@@ -116,9 +129,14 @@ export const ensureXboardSubscriptionProfile = async (
 
   let uid = existing?.uid
   if (existing && uid) {
-    const previous = await readProfileFile(uid)
+    // Only managed updates can repair a damaged file. A locked or unreadable
+    // file must stop the update, never masquerade as an empty profile.
+    const previous = await readProfileFile(uid, true)
     if (!isCurrent()) throw new Error('账户已切换')
-    if (previous !== yamlText && !(await saveProfileFile(uid, yamlText))) {
+    if (
+      previous !== yamlText &&
+      !(await saveProfileFile(uid, yamlText, true))
+    ) {
       throw new Error('订阅校验未通过，本次更新未生效')
     }
     if (!isCurrent()) throw new Error('账户已切换')

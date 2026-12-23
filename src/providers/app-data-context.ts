@@ -133,24 +133,26 @@ export const useUptimeData = (): UptimeContextType =>
 export const useAppRefreshers = (): RefreshersContextType =>
   useCtx(RefreshersContext, 'useAppRefreshers')
 
-export function useLiveProxyView(mode: 'list' | 'startup' | false = 'list') {
+export function useLiveProxyView(
+  mode: 'list' | 'startup' | false = 'list',
+  waitMs = 15000,
+) {
   const { watchProxyView } = useAppRefreshers()
   useEffect(() => {
     if (!mode) return
     const stop = watchProxyView()
     if (mode === 'list') return stop
-    // A manual-only profile may never produce a sample. Bound the wait on
-    // the home screen, where no list is open.
+    // A manual-only profile may never produce a sample.
     let waiting = true
     const timer = window.setTimeout(() => {
       waiting = false
       stop()
-    }, 15000)
+    }, waitMs)
     return () => {
       window.clearTimeout(timer)
       if (waiting) stop()
     }
-  }, [mode, watchProxyView])
+  }, [mode, waitMs, watchProxyView])
 }
 
 export const useCoreDataStatus = (): CoreDataStatusContextType =>

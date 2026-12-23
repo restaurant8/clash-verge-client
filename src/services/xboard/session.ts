@@ -1,6 +1,7 @@
 import type { XboardSession } from './types'
 
 const SESSION_KEY = 'xboard.session.v1'
+export const AI_MODE_KEY = 'muacloud.ai-mode'
 
 export const readXboardSession = (): XboardSession | null => {
   if (typeof window === 'undefined') return null
@@ -61,6 +62,7 @@ export const clearSubscriptionSyncAt = () => {
 
 export const clearXboardSession = () => {
   window.localStorage.removeItem(SESSION_KEY)
+  window.localStorage.removeItem(AI_MODE_KEY)
   clearSubscriptionSyncAt()
 }
 

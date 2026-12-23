@@ -404,29 +404,32 @@ pub async fn view_profile(index: String) -> CmdResult {
 
 /// 读取配置文件内容
 #[tauri::command]
-pub async fn read_profile_file(index: String) -> CmdResult<String> {
-    let item = {
+pub async fn read_profile_file(index: String, managed_sync: Option<bool>) -> CmdResult<String> {
+    let file = {
         let profiles = Config::profiles().await;
         let profiles_ref = profiles.latest_arc();
-        PrfItem {
-            file: profiles_ref.get_item(&index).stringify_err()?.file.to_owned(),
-            ..Default::default()
-        }
+        profiles_ref
+            .get_item(&index)
+            .stringify_err()?
+            .file
+            .clone()
+            .ok_or("file field is null")?
     };
+    let path = dirs::app_profiles_dir().stringify_err()?.join(file.as_str());
+    read_profile_text(&path, managed_sync.unwrap_or(false)).await
+}
 
-    if let Some(file) = item.file.as_ref() {
-        let path = dirs::app_profiles_dir().stringify_err()?.join(file.as_str());
-        match tokio::fs::try_exists(&path).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(String::new()),
-            Err(err) => {
-                return Err(format!("failed to check profile file \"{}\": {err}", path.display()).into());
-            }
-        }
+async fn read_profile_text(path: &std::path::Path, managed_sync: bool) -> CmdResult<String> {
+    use std::io::ErrorKind;
+    match tokio::fs::read_to_string(path).await {
+        Ok(text) => Ok(text.into()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(String::new()),
+        // Force a validated replacement only for invalid text. The writer
+        // keeps the original bytes for backup and rollback.
+        Err(err) if managed_sync && err.kind() == ErrorKind::InvalidData => Ok(String::new()),
+        Err(_) if managed_sync => Err("managed_profile_read_failed".into()),
+        Err(err) => Err(format!("failed to read the file \"{}\": {err}", path.display()).into()),
     }
-
-    let data = item.read_file().await.stringify_err()?;
-    Ok(data)
 }
 
 /// 获取下一次更新时间
@@ -439,9 +442,27 @@ pub async fn get_next_update_time(uid: String) -> CmdResult<Option<i64>> {
 
 #[cfg(test)]
 mod tests {
-    use super::commit_current_profile;
+    use super::{commit_current_profile, read_profile_text};
     use crate::config::{IProfiles, PrfItem};
     use clash_verge_draft::Draft;
+
+    #[tokio::test]
+    async fn managed_reads_distinguish_missing_damaged_and_inaccessible_files() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(nanoid::nanoid!());
+        std::fs::create_dir(&dir)?;
+        let _cleanup = scopeguard::guard(&dir, |path| {
+            let _ = std::fs::remove_dir_all(path);
+        });
+        let file = dir.join("nodes.yaml");
+        assert_eq!(read_profile_text(&file, true).await.as_deref(), Ok(""));
+        std::fs::write(&file, [0xff, 0xfe, 0x02])?;
+        assert_eq!(read_profile_text(&file, true).await.as_deref(), Ok(""));
+        assert!(read_profile_text(&file, false).await.is_err());
+        assert!(read_profile_text(&dir, true).await.is_err());
+        std::fs::write(&file, "proxies: []")?;
+        assert_eq!(read_profile_text(&file, true).await.as_deref(), Ok("proxies: []"));
+        Ok(())
+    }
 
     fn profile(uid: &str) -> PrfItem {
         PrfItem {

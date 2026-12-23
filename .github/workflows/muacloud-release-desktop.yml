@@ -118,11 +118,13 @@ jobs:
           - label: Windows x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+          # Use the standard Intel pool first and the Apple Silicon pool on
+          # retries. The explicit Rust and Tauri targets select the app CPU.
           - label: macOS Apple Silicon
-            os: macos-latest
+            os: ${{ github.run_attempt == '1' && 'macos-26-intel' || 'macos-latest' }}
             target: aarch64-apple-darwin
           - label: macOS Intel
-            os: macos-latest
+            os: ${{ github.run_attempt == '1' && 'macos-26-intel' || 'macos-latest' }}
             target: x86_64-apple-darwin
 
     steps:
